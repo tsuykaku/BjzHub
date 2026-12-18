@@ -664,21 +664,101 @@ local function queueBurst(data,file,cf,direction)
         end
     end)
 end
+--[[ 本機槍枝的開槍外觀處理；保留原生序列計時、上膛、聲音及射擊流程。 ]]
+local _ShotVisuals = {}
+do
+    local IDENTITY = CFrame.new()
+
+    --[[
+        辨識本機正在使用的槍枝或固定機槍。
+        @param File 原生玩家檔案；nil 或非槍枝會略過。
+        @return true 表示可處理本機開槍外觀。
+    ]]
+    function _ShotVisuals.IsLocalGun(File)
+        if not File or File.player ~= LP then return false end
+        local Stats = File.WeaponModule and File.WeaponModule.Stats
+        return (File.GunnerInfo and File.GunnerInfo.Mounted == true)
+            or (Stats and Stats.WeaponType == 'Gun') or false
+    end
+
+    --[[
+        僅修改原生 PlayAnimation 已複製的單次序列，保留時間與遊戲狀態標記。
+        @param File 本機槍枝的玩家檔案。
+        @param Name Fire、AimFire 或 Sliding；其他動畫保持原樣。
+    ]]
+    function _ShotVisuals.ClearSequence(File, Name)
+        if Name ~= 'Fire' and Name ~= 'AimFire' and Name ~= 'Sliding' then return end
+        local Whole = File.SequenceWhole and File.SequenceWhole[Name]
+        local Steps = Whole and Whole.Sequence and Whole.Sequence.Sequence
+        if type(Steps) ~= 'table' then return end
+        for _, Step in pairs(Steps) do
+            -- Shell 僅建立視覺彈殼；Sliding 序列本身仍負責完成上膛。
+            Step.Shell = nil
+            Step.ModelMotor = nil
+            if Name == 'Sliding' then
+                Step.AV = nil
+            else
+                local Fire = Step.AV and Step.AV.Fire
+                if Fire then Fire.Start, Fire.To = IDENTITY, IDENTITY end
+            end
+        end
+    end
+
+    if type(Animate.PlayAnimation) == 'function' then
+        local Original = Animate.PlayAnimation
+        --[[
+            先啟動完整原生動畫，再移除本次開槍的外觀資料。
+            @param File 原生玩家檔案。
+            @param Name 原生動畫名稱。
+            @param ... 完整傳遞其餘原生參數。
+            @return 原生方法的全部回傳值。
+        ]]
+        local function _PlayAnimation(File, Name, ...)
+            local Results = table.pack(Original(File, Name, ...))
+            if alive and _ShotVisuals.IsLocalGun(File) then _ShotVisuals.ClearSequence(File, Name) end
+            return table.unpack(Results, 1, Results.n)
+        end
+        Animate.PlayAnimation = _PlayAnimation
+        originals[#originals+1] = {Animate, 'PlayAnimation', Original, _PlayAnimation}
+    end
+
+    if type(Animate.UpdateFlash) == 'function' then
+        local Original = Animate.UpdateFlash
+        --[[
+            讓原生清理分支收起已存在的槍口亮光與圖片；不移除武器節點。
+            @param File 原生玩家檔案。
+            @param ... 原生時間增量等參數。
+            @return 原生方法的全部回傳值。
+        ]]
+        local function _UpdateFlash(File, ...)
+            if alive and _ShotVisuals.IsLocalGun(File) and File.FlashTable
+                and (File.FlashTable.Time or 0) < 0.05 then
+                File.FlashTable.Time, File.FlashTable.Playing = 0.05, true
+            end
+            return Original(File, ...)
+        end
+        Animate.UpdateFlash = _UpdateFlash
+        originals[#originals+1] = {Animate, 'UpdateFlash', Original, _UpdateFlash}
+    end
+end
+
+
 local shotDataCache=setmetatable({},{__mode='k'})
-local function dataForShot(data)
-    if type(data)~='table' or type(data.Options)~='table' or (not S.Disable3D and not burstRunning) then return data end
+local function dataForShot(data, bHideShotFX)
+    if type(data)~='table' or type(data.Options)~='table'
+        or (not S.Disable3D and not burstRunning and not bHideShotFX) then return data end
     local now=os.clock()
     local cached=shotDataCache[data]
-    if cached and cached.options==data.Options and cached.minimal==S.Disable3D and now-cached.time<.25 then
+    if cached and cached.options==data.Options and cached.minimal==S.Disable3D and cached.bHideShotFX==bHideShotFX and now-cached.time<.25 then
         return cached.value
     end
     local copy=table.clone(data)
     copy.Options=table.clone(data.Options)
     copy.Options.BulletTracers=false
-    if S.Disable3D then
+    if S.Disable3D or bHideShotFX then
         copy.Options.BloodEffects=false; copy.Options.BloodStains=false; copy.Options.BulletHoles=false
     end
-    shotDataCache[data]={value=copy,options=data.Options,minimal=S.Disable3D,time=now}
+    shotDataCache[data]={value=copy,options=data.Options,minimal=S.Disable3D,bHideShotFX=bHideShotFX,time=now}
     return copy
 end
 local fireOriginal=Bullets.Fire2
@@ -692,7 +772,7 @@ local fireWrapper=function(data,gui,file,cf,direction,...)
             if desired then cf,direction=aligned,desired end
         end
     end
-    local results=table.pack(fireOriginal(dataForShot(data),gui,file,cf,direction,...))
+    local results=table.pack(fireOriginal(dataForShot(data, alive and _ShotVisuals.IsLocalGun(file)),gui,file,cf,direction,...))
     if file and file.player==LP then
         if burstRunning then burstDiag.Projectiles=burstDiag.Projectiles+1
         else burstDiag.Base=burstDiag.Base+1 end
@@ -719,7 +799,13 @@ if type(Animate.OnFire)=='function' then
             optimization.SuppressedFX=optimization.SuppressedFX+1
             return
         end
-        return original(camera,data,file,...)
+        local results=table.pack(original(camera,data,file,...))
+        if alive and _ShotVisuals.IsLocalGun(file) then
+            -- 原生 OnFire 會再次寫入 Fire.To；在它完成聲音及上膛處理後清除外觀。
+            _ShotVisuals.ClearSequence(file, 'Fire')
+            _ShotVisuals.ClearSequence(file, 'AimFire')
+        end
+        return table.unpack(results,1,results.n)
     end
     Animate.OnFire=wrapper
     originals[#originals+1]={Animate,'OnFire',original,wrapper}
@@ -727,6 +813,11 @@ end
 if type(Animate.Flash)=='function' then
     local original=Animate.Flash
     local wrapper=function(file,...)
+        if alive and _ShotVisuals.IsLocalGun(file) then
+            optimization.SuppressedFX+=1
+            if file.FlashTable then file.FlashTable.Time, file.FlashTable.Playing=0.05,true end
+            return
+        end
         if alive and burstRunning and file and file.player==LP then
             optimization.SuppressedFX=optimization.SuppressedFX+1
             return
@@ -842,19 +933,31 @@ local function applyRendering()
     return success
 end
 --[[
-    可還原的客戶端畫面優化。只掃描 Map 與 Lighting，保留角色、互動與任務效果。
+    可還原的客戶端場景清理與明亮早晨。只掃描 Map 與 Lighting，保留角色、互動與任務效果。
     分批工作只在有待處理物件時運作；幀率統計沿用既有渲染回呼。
 ]]
 local _FpsBoost = {}
 do
     local MAX_PROPERTIES = 4096
+    local MAX_REMOVED = 2048
     local MAX_QUEUE = 512
     local BATCH_SIZE = 64
     local BATCH_SECONDS = 0.001
     local POST_CLASSES = {BloomEffect=true, BlurEffect=true, SunRaysEffect=true, DepthOfFieldEffect=true}
+    local COSMETIC_CLASSES = {
+        ParticleEmitter=true, Smoke=true, Sparkles=true, Fire=true, Texture=true,
+        Decal=true, SurfaceAppearance=true, PointLight=true, SpotLight=true, SurfaceLight=true,
+    }
+    local LIGHTING_CLASSES = {Atmosphere=true, Sky=true, ColorCorrectionEffect=true}
+    local MORNING = {
+        ClockTime=9, Brightness=2, GlobalShadows=false, EnvironmentSpecularScale=0,
+        Ambient=Color3.fromRGB(180,180,180), OutdoorAmbient=Color3.fromRGB(180,180,180),
+        ColorShift_Top=Color3.new(), ColorShift_Bottom=Color3.new(), ExposureCompensation=0.3,
+    }
     local PROTECTED_NAMES = {
         ['Checkpoint Doors']=true, RunwayLights=true, Interact=true,
-        ['Client Walls']=true, ['Infected Walls']=true,
+        ['Client Walls']=true, ['Infected Walls']=true, Signs=true, Sign=true,
+        Doors=true, Emblems=true, Objectives=true, Checkpoints=true,
     }
     local _bEnabled = false
     local _bStopped = false
@@ -864,9 +967,15 @@ do
     local _Worker
     local _Map
     local _Lighting
+    local _NativeMap
+    local _LightingScene
     local _Connections = {}
     local _MapConnections = {}
     local _Records = setmetatable({}, {__mode='k'})
+    -- 移出場景的外觀物件保留有界引用，供關閉時還原；不複製或銷毀遊戲物件。
+    local _Removed = {}
+    local _RemovedParents = {}
+    local _RemovedCount = 0
     local _PropertyCount = 0
     local _Processed = 0
     local _Failures = 0
@@ -890,7 +999,7 @@ do
     --[[ 讀取屬性，供 pcall 隔離已移除物件或不支援的屬性。 ]]
     local function _Read(Object, Key) return Object[Key] end
 
-    --[[ 寫入單一外觀屬性；不建立或銷毀遊戲物件。 ]]
+    --[[ 寫入單一外觀屬性或 Parent；不銷毀遊戲物件。 ]]
     local function _Write(Object, Key, Value) Object[Key] = Value end
 
     --[[ 解除自己持有的連線，並清空容器。 ]]
@@ -911,13 +1020,89 @@ do
         end
     end
 
+    --[[
+        釋放移出記錄；只在物件仍未掛回且原父節點仍在場景時還原。
+        @param Object 要交還的外觀物件。
+        @param bRestore true 表示還原，false 用於串流移出或原場景被替換。
+    ]]
+    local function _ReleaseRemoved(Object, bRestore)
+        local Entry = _Removed[Object]
+        if not Entry then return end
+        _Removed[Object] = nil
+        _RemovedCount = _RemovedCount - 1
+        local Siblings = _RemovedParents[Entry.Parent]
+        if Siblings then
+            Siblings[Object] = nil
+            if next(Siblings) == nil then _RemovedParents[Entry.Parent] = nil end
+        end
+        if bRestore and Object.Parent == nil and (Entry.Parent == _Lighting
+            or Entry.Parent:IsDescendantOf(workspace)) then
+            pcall(_Write, Object, 'Parent', Entry.Parent)
+        end
+    end
+
+    --[[
+        暫時移除純外觀節點，保留原父節點以支援 Toggle 還原。
+        @param Object 已通過用途與保護範圍檢查的外觀物件。
+    ]]
+    local function _Remove(Object)
+        if not _bEnabled or _Removed[Object] or not Object.Parent then return end
+        local Parent = Object.Parent
+        if Parent == _Lighting then
+            -- 遊戲換場景會重新複製同名光效；交還時只保留最新一組。
+            for Previous in pairs(_RemovedParents[Parent] or {}) do
+                if Previous.Name == Object.Name and Previous.ClassName == Object.ClassName then
+                    _ReleaseRemoved(Previous, false)
+                end
+            end
+        end
+        if _RemovedCount >= MAX_REMOVED then _bLimited = true; return end
+        local Entry = {Parent=Parent, Map=if Parent == _Lighting then nil else _Map}
+        _Removed[Object] = Entry
+        _RemovedCount = _RemovedCount + 1
+        if not _RemovedParents[Parent] then _RemovedParents[Parent] = {} end
+        _RemovedParents[Parent][Object] = true
+        local Generation = _Generation
+        local bWritten = pcall(_Write, Object, 'Parent', nil)
+        if Generation ~= _Generation or not _bEnabled then
+            if Object.Parent == nil and not _Removed[Object] and (Parent == _Lighting
+                or Parent:IsDescendantOf(workspace)) then pcall(_Write, Object, 'Parent', Parent) end
+            return
+        end
+        if not bWritten then _Failures = _Failures + 1; _ReleaseRemoved(Object, true) end
+    end
+
+    --[[
+        原生 Map.UpdateLighting 會替換整組光效；新場景不還原上一張地圖的天空或光照。
+        @return true 表示原生場景已更新，需要重新擷取目前光照原值。
+    ]]
+    local function _SyncLightingScene()
+        if not _NativeMap or _NativeMap.Scene == _LightingScene then return false end
+        _LightingScene = _NativeMap.Scene
+        for Object, Entry in pairs(_Removed) do
+            if Entry.Parent == _Lighting then _ReleaseRemoved(Object, false) end
+        end
+        for _ in pairs(_Records[_Lighting] or {}) do _PropertyCount = _PropertyCount - 1 end
+        _Records[_Lighting] = nil
+        return true
+    end
+
     --[[ 記錄原值後才寫入，確保屬性事件中關閉功能也能正確還原。 ]]
     local function _Set(Object, Key, Value)
         if not _bEnabled then return end
         if Object ~= _Lighting and Object.Parent ~= _Lighting
             and (not _Map or not Object:IsDescendantOf(_Map)) then return end
         local Properties = _Records[Object]
-        if Properties and Properties[Key] then return end
+        local Existing = Properties and Properties[Key]
+        if Existing then
+            -- 地圖或遊戲更新光照後，保存最新原值並重新套用早晨；不需要每幀寫入。
+            if Object ~= _Lighting then return end
+            local bRead, Current = pcall(_Read, Object, Key)
+            if not bRead or Current == Value then return end
+            Existing.Before = Current
+            if not pcall(_Write, Object, Key, Value) then _Failures = _Failures + 1 end
+            return
+        end
         local bRead, Before = pcall(_Read, Object, Key)
         if not bRead then _Failures = _Failures + 1; return end
         if Before == Value then return end
@@ -947,46 +1132,41 @@ do
         local Ancestor = Object
         while Ancestor and Ancestor ~= _Map do
             if PROTECTED_NAMES[Ancestor.Name] or Ancestor:GetAttribute('FpsBoostPreserve') == true
-                or Ancestor:IsA('ProximityPrompt') or Ancestor:IsA('ClickDetector') then return false, false end
+                or Ancestor:IsA('ProximityPrompt') or Ancestor:IsA('ClickDetector')
+                or Ancestor:FindFirstChildOfClass('ProximityPrompt')
+                or Ancestor:FindFirstChildOfClass('ClickDetector') then return false, false end
             if Ancestor:IsA('Model') and Ancestor:FindFirstChildOfClass('Humanoid') then return false, false end
-            if Ancestor.Name == 'Background' or Ancestor.Name == 'Vegetation' then bDecorative = true end
+            if Ancestor.Name == 'Background' or Ancestor.Name == 'Vegetation'
+                or Ancestor.Name == 'ExteriorWallLight' or Ancestor.Name == 'TileCeiling' then bDecorative = true end
             Ancestor = Ancestor.Parent
         end
         return true, bDecorative
     end
 
-    --[[ 只套用渲染屬性；不變更 Material、物理、碰撞、光源亮度、霧或能見度設定。 ]]
+    --[[
+        分批移出純外觀節點並套用明亮早晨，保留所有實體部件與任務提示。
+        @param Object 掃描到的 Map 或 Lighting 節點；不相關節點會直接略過。
+    ]]
     local function _Process(Object)
         _Processed = _Processed + 1
+        if _SyncLightingScene() or Object == _Lighting then
+            for Key, Value in pairs(MORNING) do _Set(_Lighting, Key, Value) end
+            if Object == _Lighting then return end
+        end
         local Class = Object.ClassName
-        if Object == _Lighting then
-            _Set(Object, 'EnvironmentSpecularScale', 0)
-            return
-        end
-        if _Lighting and Object.Parent == _Lighting and POST_CLASSES[Class] then
+        if _Lighting and Object.Parent == _Lighting and (POST_CLASSES[Class] or LIGHTING_CLASSES[Class]) then
             local Name = string.lower(Object.Name)
-            if Name ~= 'blur' and not Name:find('damage',1,true) and not Name:find('fade',1,true)
-                and not Name:find('intro',1,true) and not Name:find('mission',1,true)
-                and Object:GetAttribute('FpsBoostPreserve') ~= true then _Set(Object, 'Enabled', false) end
+            if Name ~= 'blur' and Name ~= 'b/w' and not Name:find('damage',1,true)
+                and not Name:find('fade',1,true) and not Name:find('intro',1,true)
+                and not Name:find('mission',1,true)
+                and Object:GetAttribute('FpsBoostPreserve') ~= true then _Remove(Object) end
             return
         end
-        if not (Object:IsA('BasePart') or Object:IsA('Light') or Class == 'ParticleEmitter'
-            or Class == 'Smoke' or Class == 'Sparkles') then return end
+        if not COSMETIC_CLASSES[Class] then return end
         local bScoped, bDecorative = _Scope(Object)
         if not bScoped then return end
-        if Object:IsA('BasePart') then
-            if not Object.Anchored or Object.Transparency >= 0.95 then return end
-            _Set(Object, 'CastShadow', false)
-            if bDecorative then
-                _Set(Object, 'Reflectance', 0)
-                if Class == 'MeshPart' then _Set(Object, 'RenderFidelity', Enum.RenderFidelity.Performance) end
-            end
-        elseif Object:IsA('Light') then
-            _Set(Object, 'Shadows', false)
-        elseif bDecorative then
-            -- Unknown fire, weather, weapon, loot and objective particles are deliberately left alone.
-            _Set(Object, 'Enabled', false)
-        end
+        -- 重複鋪設的 Texture 不承載告示；單張 Decal、材質與粒子只移除背景裝飾內的節點。
+        if Class == 'Texture' or bDecorative then _Remove(Object) end
     end
 
     --[[ 取消自己的工作；正在執行的工作透過版本檢查退出，不取消呼叫端。 ]]
@@ -1060,8 +1240,8 @@ do
     local function _OnAdded(Object)
         if not _bEnabled or _Queued[Object] then return end
         local Class = Object.ClassName
-        if not (Object:IsA('BasePart') or Object:IsA('Light') or POST_CLASSES[Class]
-            or Class == 'ParticleEmitter' or Class == 'Smoke' or Class == 'Sparkles') then return end
+        if Object ~= _Lighting and not (COSMETIC_CLASSES[Class] or POST_CLASSES[Class] or LIGHTING_CLASSES[Class]) then return end
+        if _Removed[Object] and Object.Parent ~= nil then _ReleaseRemoved(Object, false) end
         if _Tail - _Head + 1 >= MAX_QUEUE then _bRescan = true; _Schedule(); return end
         _Tail = _Tail + 1; _Queue[_Tail] = Object; _Queued[Object] = true
         _Schedule()
@@ -1069,7 +1249,19 @@ do
 
     --[[ 串流移出、銷毀或移到其他容器時，及時交還原有外觀並釋放記錄。 ]]
     local function _OnRemoving(Object)
-        if _bEnabled then _RestoreObject(Object) end
+        if not _bEnabled or _Removed[Object] then return end
+        -- 原父節點被串流移出後不再持有外觀物件，避免保留整個舊區域。
+        for Removed in pairs(_RemovedParents[Object] or {}) do _ReleaseRemoved(Removed, false) end
+        _RestoreObject(Object)
+    end
+
+    --[[
+        光照被遊戲改寫時，只排入一次工作；本功能自己的寫入不會重複排程。
+        @param Key Lighting 的原生變更屬性名稱。
+    ]]
+    local function _OnLightingChanged(Key)
+        local Wanted = MORNING[Key]
+        if _bEnabled and Wanted ~= nil and _Lighting[Key] ~= Wanted then _OnAdded(_Lighting) end
     end
 
     --[[ 地圖更換時釋放舊連線與外觀，僅重新掃描新地圖和 Lighting。 ]]
@@ -1080,6 +1272,9 @@ do
         local OldMap = _Map
         _Map = Map
         if OldMap then
+            for Object, Entry in pairs(_Removed) do
+                if Entry.Map == OldMap then _ReleaseRemoved(Object, true) end
+            end
             for Object in pairs(_Records) do
                 if Object:IsDescendantOf(OldMap) then _RestoreObject(Object) end
             end
@@ -1106,10 +1301,12 @@ do
         _bEnabled = false
         _CancelWork()
         _Disconnect(_Connections); _Disconnect(_MapConnections)
+        for Object in pairs(_Removed) do _ReleaseRemoved(Object, true) end
+        table.clear(_Removed); table.clear(_RemovedParents); _RemovedCount = 0
         for Object in pairs(_Records) do _RestoreObject(Object) end
         _Records = setmetatable({}, {__mode='k'})
         _PropertyCount = 0
-        _Map, _Lighting = nil, nil
+        _Map, _Lighting, _NativeMap, _LightingScene = nil, nil, nil, nil
         _BeforeMap = nil
         table.clear(_OffWindows)
         _OffMap = if _bStopped then nil else workspace:FindFirstChild('Map')
@@ -1135,10 +1332,16 @@ do
         _WarmUntil = os.clock() + 3
         _Processed, _Failures, _bLimited = 0, 0, false
         _Lighting = game:GetService('Lighting')
+        local MapScript = clientScript and clientScript:FindFirstChild('Map')
+        if MapScript then
+            local bRead, Module = pcall(require, MapScript)
+            if bRead and type(Module) == 'table' then _NativeMap, _LightingScene = Module, Module.Scene end
+        end
         _Connections[1] = _Lighting.DescendantAdded:Connect(_OnAdded)
         _Connections[2] = _Lighting.DescendantRemoving:Connect(_OnRemoving)
         _Connections[3] = workspace.ChildAdded:Connect(_OnWorldAdded)
         _Connections[4] = workspace.ChildRemoved:Connect(_OnWorldRemoved)
+        _Connections[5] = _Lighting.Changed:Connect(_OnLightingChanged)
         _Map = nil
         _WatchMap(_BeforeMap)
         -- An empty lobby still needs its Lighting pass.
@@ -1154,6 +1357,7 @@ do
             Enabled=_bEnabled, CurrentFPS=_CurrentFPS, BeforeFPS=_BeforeFPS,
             AfterFPS=if _AfterSeconds > 0 then _AfterFrames/_AfterSeconds else nil,
             AfterSampleSeconds=_AfterSeconds, OwnedProperties=_PropertyCount,
+            RemovedInstances=_RemovedCount, RemovedLimit=MAX_REMOVED,
             ProcessedObjects=_Processed, SkippedErrors=_Failures, PropertyLimit=MAX_PROPERTIES,
             LimitReached=_bLimited, Pending=_Worker ~= nil, RenderingDisabled=_bRenderDisabled,
         }
@@ -1164,8 +1368,8 @@ do
         local Paragraph = _FpsBoost.Paragraph
         if not Paragraph then return end
         local Stats = _FpsBoost.GetStats()
-        local Text = if _bEnabled then string.format('已啟用｜%d 項外觀調整%s%s',
-            _PropertyCount, if _Worker then '｜分批套用中' else '',
+        local Text = if _bEnabled then string.format('已啟用｜移出 %d 個外觀物件｜明亮早晨 09:00%s%s',
+            _RemovedCount, if _Worker then '｜分批套用中' else '',
             if _bLimited then '｜已達記錄上限' else '') else '已關閉，外觀已交還遊戲'
         if _bRenderDisabled then Text = Text .. '\n3D 渲染已關閉，暫停 FPS 比較'
         else
@@ -1204,6 +1408,7 @@ do
         local Frames, Seconds = _SampleFrames, _SampleSeconds
         _SampleFrames, _SampleSeconds = 0, 0
         _CurrentFPS = Frames / Seconds
+        if _bEnabled and _NativeMap and _NativeMap.Scene ~= _LightingScene then _OnAdded(_Lighting) end
         local Map = workspace:FindFirstChild('Map')
         if not _bEnabled then
             if Map ~= _OffMap then
@@ -2557,7 +2762,7 @@ local setupOK, setupError=pcall(function()
         applyAdminGuard(); adminStatusTime=1; updateAdminStatus(0)
     end})
     toggle(configSection,'自動提高幀數','bFpsBoost',
-        '降低場景裝飾、陰影與後製負擔；關閉時還原外觀，保留角色與任務效果',_FpsBoost.Apply)
+        '移除非必要粒子、貼圖與光效，固定明亮早晨；關閉時還原，保留任務與互動物件',_FpsBoost.Apply)
     _FpsBoost.Paragraph=configSection:CreateParagraph({Title='FPS Boost 狀態',Content='準備收集幀率參考值…'})
     renderControl=toggle(configSection,'關閉 3D 渲染','Disable3D',
         '停止繪製 3D 場景；保留介面，關閉此開關即可恢復',applyRendering)
