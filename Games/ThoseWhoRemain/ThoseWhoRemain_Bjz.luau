@@ -49,7 +49,7 @@ if Env.__TWR_BJZ then Env.__TWR_BJZ.Stop() end
 local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     FOV=180, Distance=1500, Visible=true, Head=true, ShowFOV=true,
     Extender=false, Limb='Head', LimbSize=5, LimbTransparency=.8, ResetDead=false,
-    Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false}
+    Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false, bAutoRegions=false}
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
 local adminContext,adminParagraph,cancelAdminGuard
@@ -905,6 +905,26 @@ local function copyDebug()
     Window:Notify({Title='無法寫入剪貼簿',Content='Debug 已輸出至執行器主控台，可從主控台複製。'})
 end
 --[[
+    取得正在回合內存活的角色根部，避免移動大廳角色或重生中的角色。
+    @return 可移動的根部，未符合回合與存活條件時為 nil。
+]]
+local function _GetLiveRoot(): BasePart?
+    local GameStuff = RS:FindFirstChild('Game Stuff')
+    local Stage = GameStuff and GameStuff:FindFirstChild('StageName')
+    local TempStats = LP:FindFirstChild('TempStats')
+    local Spawned = TempStats and TempStats:FindFirstChild('Spawned')
+    local Character = LP.Character
+    local Humanoid = Character and Character:FindFirstChildOfClass('Humanoid')
+    local Root = Character and Character:FindFirstChild('HumanoidRootPart')
+    if Stage and Stage.Value == 'Game' and Spawned and Spawned.Value
+        and Humanoid and Humanoid.Health > 0 and Root and Root:IsA('BasePart')
+        and not Root.Anchored then
+        return Root
+    end
+    return nil
+end
+
+--[[
     聖誕任務禮物的拾取控制器。快照確認目標位於 Ignore.Presents，
     並由 RE 的 PresentTaken / {Present, By} 回報結果。
     目標無 ProximityPrompt 且 CanTouch=false，未找到直接領取的客戶端協定。
@@ -919,25 +939,6 @@ do
     local _Status = '已關閉'
     local _LastResult = '等待拾取'
 
-    --[[
-        取得正在回合內存活的角色根部，避免移動大廳角色或重生中的角色。
-        @return 可移動的根部，未符合回合與存活條件時為 nil。
-    ]]
-    local function _GetRoot(): BasePart?
-        local GameStuff = RS:FindFirstChild('Game Stuff')
-        local Stage = GameStuff and GameStuff:FindFirstChild('StageName')
-        local TempStats = LP:FindFirstChild('TempStats')
-        local Spawned = TempStats and TempStats:FindFirstChild('Spawned')
-        local Character = LP.Character
-        local Humanoid = Character and Character:FindFirstChildOfClass('Humanoid')
-        local Root = Character and Character:FindFirstChild('HumanoidRootPart')
-        if Stage and Stage.Value == 'Game' and Spawned and Spawned.Value
-            and Humanoid and Humanoid.Health > 0 and Root and Root:IsA('BasePart')
-            and not Root.Anchored then
-            return Root
-        end
-        return nil
-    end
 
     --[[
         結束本次嘗試，角色仍位於本功能的落點附近時恢復原位置與速度。
@@ -947,12 +948,21 @@ do
         local Attempt = _Attempt
         _Attempt = nil
         if not Attempt or not Attempt.Origin then return end
-        local Root = _GetRoot()
+        local Root = _GetLiveRoot()
         if Root ~= Attempt.Root or workspace:FindFirstChild('Map') ~= Attempt.Map
             or (Root.Position - Attempt.Destination).Magnitude > 6 then return end
         Root.CFrame = Attempt.Origin
         Root.AssemblyLinearVelocity = Attempt.LinearVelocity
         Root.AssemblyAngularVelocity = Attempt.AngularVelocity
+    end
+
+    --[[
+        結束暫時的拾取移動，讓手動區域傳送優先控制角色。
+        @param Seconds 暫停自動尋找下一份禮物的秒數。
+    ]]
+    function _PresentCollector.Pause(Seconds: number)
+        _FinishAttempt()
+        _ReadyAt = math.max(_ReadyAt, os.clock() + Seconds)
     end
 
     --[[
@@ -997,7 +1007,7 @@ do
     ]]
     local function _Step()
         local Now = os.clock()
-        local Root = _GetRoot()
+        local Root = _GetLiveRoot()
         local Ignore = workspace:FindFirstChild('Ignore')
         local Folder = Ignore and Ignore:FindFirstChild('Presents')
         if not Root or not Folder then
@@ -1199,8 +1209,493 @@ do
 end
 
 
+--[[
+    依任務的 Line 或 Door 定位入口與出口，並以伺服器 Step 確認階段推進。
+    快照沒有伺服器端過關程式，Bounds 僅作為候選抵達區域，實際條件由伺服器判定。
+]]
+local _RegionTravel = {}
+do
+    --[[
+        來自提供的快照 ReplicatedStorage.Modules.Modes.SaveChristmas.Steps。
+        區域輪詢直接讀取此版本的階段設定，避免 Executor 的 require 在轉場時阻塞。
+        場景位置仍取自即時的 Line、Door.Bounds 與 MissionSleigh。
+    ]]
+    local MISSION_STEPS = {
+        {Line={'Factory Front Entrance',15}, Objective='GO TO ENTRANCE'},
+        {Time=60, Objective='REARM AT ARMORY'},
+        {Door='Maze1', Time=60, Objective='ENTER THE MAZE'},
+        {Door='BossFight', Objective='FIND THE WAY OUT'},
+        {Boss='Elf King', Objective='KILL THE ELF KING'},
+        {Door='Maze2', Time=60, Objective='ENTER THE MAZE'},
+        {Door='PreDocking', Objective='FIND THE WAY OUT'},
+        {Time=60, Objective='REARM AND HEAL'},
+        {Door='Exfil', Time=60, Objective='GET TO THE RUNWAY'},
+        {Objective='HOLD OUT FOR THE SLEIGH'},
+        {ToSleigh=true, Objective='GET ON THE SLEIGH'},
+    }
+
+    --[[
+        快照中的出口座標用於預載入，其他出口的傳送位置取自即時物件。
+        來源為 Ignore.Walls.Factory Front Entrance 與 Map.Checkpoint Doors 的 Bounds。
+    ]]
+    local STREAM_POINTS = {
+        Maze1=Vector3.new(325.357697,12.0483437,204.043289),
+        BossFight=Vector3.new(6647,51.75,34.9998779),
+        Maze2=Vector3.new(4343,35.3700409,189.098129),
+        PreDocking=Vector3.new(6717,51.75,1895),
+        Exfil=Vector3.new(4379.2002,35.369915,10.5999317),
+    }
+    --[[
+        快照中 Factory Front Entrance 的實際邊界資料。
+        第一階段入口標記尚未出現時，仍能依此邊界傳送並等待伺服器確認。
+    ]]
+    local SNAPSHOT_ENTRANCE = {
+        Name='Factory Front Entrance',
+        Frame=CFrame.new(226.477722,61,131.449829,
+            -0.438346624,0,-0.898806036,
+            0,1,0,
+            0.898806036,0,-0.438346624),
+        Size=Vector3.new(98.5841064,394,8),
+    }
+
+    local _StreamRequest
+    local _SleighCache
+    local _NextBoardAt = 0
+    local _HeartbeatConnection
+    local _Pending
+    local _Observed
+    local _LastRoute
+    local _NextAt = 0
+    local _Elapsed = 0
+    local _Generation = 0
+    local _bUpdating = false
+    local _LastStatus
+
+    --[[
+        只在狀態改變時更新介面，避免自動輪詢反覆彈出通知。
+        @param Message 區域傳送的目前狀態。
+    ]]
+    local function _SetStatus(Message: string)
+        if Message == _LastStatus then return end
+        _LastStatus = Message
+        if _RegionTravel.Paragraph then
+            _RegionTravel.Paragraph:Set('自動區域傳送狀態', Message)
+        end
+    end
+
+    --[[
+        取消本功能持有的預載入工作，讓關閉開關、轉場與卸載都能釋放等待。
+    ]]
+    local function _CancelStream()
+        local Request = _StreamRequest
+        _StreamRequest = nil
+        if Request and Request.Thread and coroutine.status(Request.Thread) ~= 'dead' then
+            pcall(task.cancel, Request.Thread)
+        end
+    end
+
+    --[[
+        在獨立工作中送出有時限的原生場景預載入請求。
+        @param Request 本次請求的座標、時限與結果欄位。
+    ]]
+    local function _LoadArea(Request)
+        local bSuccess, RequestError = pcall(LP.RequestStreamAroundAsync, LP, Request.Position, 2)
+        if _StreamRequest ~= Request then return end
+        Request.bDone = true
+        Request.RetryAt = os.clock() + 3
+        if not bSuccess then Request.Error = tostring(RequestError) end
+    end
+
+    --[[
+        請求指定區域，並由獨立輪詢確認物件是否已出現；不阻塞區域更新。
+        @param Position 即時目標座標，或物件缺失時從快照取得的載入提示座標。
+        @param bMissing true 表示位置物件仍未出現，完成請求後仍會等待或重試。
+        @return true 表示可以繼續處理已載入的目標，false 表示正在等待預載入。
+    ]]
+    local function _EnsureStream(Position: Vector3, bMissing: boolean): boolean
+        if not workspace.StreamingEnabled then return true end
+        if type(LP.RequestStreamAroundAsync) ~= 'function' then
+            _SetStatus('目前無法請求場景預載入，等待入口物件出現')
+            return not bMissing
+        end
+        local Now = os.clock()
+        if _StreamRequest and (_StreamRequest.Position - Position).Magnitude > 1 then _CancelStream() end
+        local Request = _StreamRequest
+        if Request and not Request.bDone and Now - Request.StartedAt >= 3 then
+            _CancelStream()
+            Request.Thread = nil
+            Request.bDone = true
+            Request.Error = '場景預載入請求逾時'
+            Request.RetryAt = Now + 3
+            _StreamRequest = Request
+        end
+        if Request and Request.bDone then
+            if Request.Error and not Request.bReported then
+                Request.bReported = true
+                if Window and not Window.bDestroyed then
+                    Window:Notify({Title='場景預載入請求失敗', Content=Request.Error})
+                end
+            end
+            if not bMissing then return true end
+            if Now < Request.RetryAt then
+                _SetStatus(if Request.Error then Request.Error .. '，稍後重試'
+                    else '已請求預載入，等待入口物件出現')
+                return false
+            end
+            _CancelStream()
+            Request = nil
+        end
+        if not Request then
+            Request = {Position=Position, StartedAt=Now, bDone=false}
+            _StreamRequest = Request
+            Request.Thread = task.defer(_LoadArea, Request)
+        end
+        _SetStatus('正在請求入口附近的場景預載入')
+        return false
+    end
+
+
+    --[[
+        檢查伺服器安排的區域切換是否尚未結束。
+        @return true 表示轉場進行中，false 表示目前沒有等待中的轉場。
+    ]]
+    local function _IsTransitioning(): boolean
+        local SwapAt = workspace:GetAttribute('CheckpointSwap')
+        return type(SwapAt) == 'number' and SwapAt > workspace:GetServerTimeNow()
+    end
+
+    --[[
+        使用伺服器公布的 Mode 與 Step 取得已查證的任務階段設定。
+        @param Step 目前任務階段。
+        @return 階段設定，模式或階段不符時為 nil。
+        @return 等待原因，成功時為 nil。
+    ]]
+    local function _ReadStep(Step)
+        if workspace:GetAttribute('Mode') ~= 'SaveChristmas' then
+            return nil, '等待 SAVE CHRISTMAS 任務'
+        end
+        if type(Step) ~= 'number' or Step % 1 ~= 0 then
+            return nil, '等待有效的任務階段'
+        end
+        local Current = MISSION_STEPS[Step]
+        if not Current then return nil, '尚未支援的任務階段：' .. tostring(Step) end
+        return Current, nil
+    end
+
+    --[[
+        從已確認的場景路徑取得本階段的位置目標。
+        @param Current 原生任務階段設定。
+        @param Map 目前載入的地圖。
+        @return 入口標記或出口邊界，尚未載入時為 nil。
+        @return true 表示 Line 入口，false 表示 Door 出口。
+        @return 目前應等待的條件，取得位置時為 nil。
+    ]]
+    local function _FindTarget(Current, Map)
+        if Current.Boss then return nil, false, '等待擊敗 ' .. tostring(Current.Boss) end
+        if type(Current.Door) == 'string' and Current.Door ~= '' then
+            local Doors = Map:FindFirstChild('Checkpoint Doors')
+            local Door = Doors and Doors:FindFirstChild(Current.Door)
+            local Bounds = Door and Door:FindFirstChild('Bounds')
+            if Bounds and Bounds:IsA('BasePart') then return Bounds, false, nil end
+            return nil, false, '等待出口載入：' .. Current.Door
+        end
+        if type(Current.Line) == 'table' and type(Current.Line[1]) == 'string' then
+            local Ignore = workspace:FindFirstChild('Ignore')
+            local Walls = Ignore and Ignore:FindFirstChild('Walls')
+            local Line = Walls and Walls:FindFirstChild(Current.Line[1])
+            if Line and Line:IsA('BasePart') then return Line, true, nil end
+            return nil, true, '等待入口標記載入：' .. Current.Line[1]
+        end
+        if Current.Time then return nil, false, '等待倒數或補給階段完成：' .. tostring(Current.Objective) end
+        return nil, false, '等待任務條件：' .. tostring(Current.Objective or '目前沒有可辨識的位置目標')
+    end
+
+    --[[
+        將角色移至本次目標，並停止原有慣性。
+        @param Root 正在回合內存活的角色根部。
+        @param Destination 要抵達的位置與朝向。
+    ]]
+    local function _Move(Root: BasePart, Destination: CFrame)
+        Root.CFrame = Destination
+        Root.AssemblyLinearVelocity = Vector3.zero
+        Root.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    --[[
+        開始一次位置觸發嘗試。先停留入口附近或出口邊界內，再跨到另一側。
+        @param Root 目前存活的角色根部。
+        @param Map 目前載入的地圖。
+        @param Step 目前任務階段。
+        @param Target 已辨識的位置標記；第一階段入口缺失時為 nil，改用快照邊界。
+        @param bLine 是否為 Line 入口。
+    ]]
+    local function _Begin(Root, Map, Step, Target: BasePart?, bLine: boolean)
+        _PresentCollector.Pause(0.5)
+        Root = _GetLiveRoot()
+        if not Root or not alive or not S.bAutoRegions then return end
+        if not Target and not bLine then return end
+        if Target and not Target:IsDescendantOf(workspace) then return end
+        local Frame = if Target then Target.CFrame else SNAPSHOT_ENTRANCE.Frame
+        local Size = if Target then Target.Size else SNAPSHOT_ENTRANCE.Size
+        local Label = if Target then Target.Parent.Name .. '／' .. Target.Name else SNAPSHOT_ENTRANCE.Name
+        local RouteKey = if bLine then (if Target then Target.Name else SNAPSHOT_ENTRANCE.Name) else Target
+        local LocalPosition = Frame:PointToObjectSpace(Root.Position)
+        local Direction = if LocalPosition.Z <= 0 then 1 else -1
+        if _LastRoute and _LastRoute.Root == Root and _LastRoute.Map == Map
+            and _LastRoute.Step == Step and _LastRoute.Target == RouteKey then
+            Direction = _LastRoute.Direction
+        end
+        _LastRoute = {Root=Root, Map=Map, Step=Step, Target=RouteKey, Direction=Direction}
+        local Humanoid = Root.Parent:FindFirstChildOfClass('Humanoid')
+        local StandingHeight = math.max(3, Humanoid.HipHeight + Root.Size.Y * 0.5)
+        local Height = if bLine then LocalPosition.Y else -Size.Y * 0.5 + StandingHeight
+        local Distance = Size.Z * 0.5 + (if bLine then 2 else 3)
+        local NearZ = if bLine then -Direction * Distance else 0
+        local Near = Frame * CFrame.new(0, Height, NearZ)
+        local Across = Frame * CFrame.new(0, Height, Direction * Distance)
+        local Now = os.clock()
+        _Pending = {
+            Root=Root, Map=Map, Step=Step, Target=Target, Parent=Target and Target.Parent,
+            Container=if bLine then (Target and Target.Parent) else Map,
+            Across=CFrame.new(Across.Position) * Root.CFrame.Rotation,
+            CrossAt=Now + 1.2, Deadline=Now + 6, bCrossed=false,
+        }
+        _Move(Root, CFrame.new(Near.Position) * Root.CFrame.Rotation)
+        _SetStatus('階段 ' .. tostring(Step) .. '：'
+            .. (if Target then '已抵達 ' else '已依快照入口座標傳送至 ')
+            .. Label .. '，等待伺服器確認')
+    end
+
+    --[[
+        依原生 SleighPath 的甲板判斷登乘位置，使用移動中雪橇的即時座標。
+        @param Root 目前回合內存活的角色根部。
+        @param Generation 本次更新所屬的開關版本。
+    ]]
+    local function _BoardSleigh(Root: BasePart, Generation: number)
+        _PresentCollector.Pause(0.5)
+        Root = _GetLiveRoot()
+        if not Root then return end
+        local BoardingStep = workspace:GetAttribute('Step')
+        local DeckIndex = Root.Parent:GetAttribute('SleighDeck')
+        if type(DeckIndex) == 'number' and DeckIndex > 0 then
+            _SetStatus('伺服器已確認登上雪橇')
+            return
+        end
+        local Ignore = workspace:FindFirstChild('Ignore')
+        local Sleigh = Ignore and Ignore:FindFirstChild('MissionSleigh')
+        if not Sleigh or not Sleigh:IsA('Model') then
+            _SetStatus('等待雪橇抵達並載入')
+            return
+        end
+        if not _SleighCache or _SleighCache.Model ~= Sleigh then
+            local Modules = RS:FindFirstChild('Modules')
+            local PathScript = Modules and Modules:FindFirstChild('SleighPath')
+            if not PathScript then _SetStatus('等待雪橇甲板模組載入'); return end
+            local bLoaded, Path = pcall(require, PathScript)
+            if Generation ~= _Generation or not alive or not S.bAutoRegions then return end
+            if Root ~= _GetLiveRoot() or Sleigh.Parent ~= Ignore
+                or BoardingStep ~= workspace:GetAttribute('Step') then return end
+            if not bLoaded or type(Path) ~= 'table' or type(Path.Sections) ~= 'function'
+                or type(Path.Decks) ~= 'function' or type(Path.Over) ~= 'function' then
+                _SetStatus('無法讀取此版本的雪橇甲板設定')
+                return
+            end
+            local bSections, Sections, Parts, Of = pcall(Path.Sections, Sleigh)
+            if not bSections then _SetStatus('等待雪橇結構載入完成'); return end
+            local bDecks, Decks = pcall(Path.Decks, Sections, Parts, Of)
+            if not bDecks or type(Decks) ~= 'table' then
+                _SetStatus('等待雪橇甲板載入完成')
+                return
+            end
+            _SleighCache = {Model=Sleigh, Path=Path, Decks=Decks}
+        end
+        local Target
+        local Largest = 0
+        for _, Deck in pairs(_SleighCache.Decks) do
+            if Deck:IsA('BasePart') and Deck:IsDescendantOf(Sleigh) then
+                if _SleighCache.Path.Over(Deck, Root.Position) then
+                    _SetStatus('已在雪橇甲板上，等待伺服器確認登乘')
+                    return
+                end
+                local Area = Deck.Size.X * Deck.Size.Z
+                if Area > Largest then Target, Largest = Deck, Area end
+            end
+        end
+        if not Target then
+            _SleighCache = nil
+            _SetStatus('等待可站立的雪橇甲板')
+            return
+        end
+        if os.clock() < _NextBoardAt then
+            _SetStatus('等待下一次雪橇登乘嘗試')
+            return
+        end
+        local Humanoid = Root.Parent:FindFirstChildOfClass('Humanoid')
+        local StandingHeight = math.max(3, Humanoid.HipHeight + Root.Size.Y * 0.5)
+        local Position = (Target.CFrame * CFrame.new(0, Target.Size.Y * 0.5 + StandingHeight + 0.2, 0)).Position
+        _Move(Root, CFrame.new(Position) * Root.CFrame.Rotation)
+        _NextBoardAt = os.clock() + 1.5
+        _SetStatus('已傳送至雪橇甲板，等待伺服器登乘確認')
+    end
+
+
+    --[[
+        推進自動傳送；死亡或轉場時等待，階段變更後重新讀取下一個目標。
+        @param Generation 本次更新所屬的開關版本，阻止取消後的舊工作繼續移動。
+    ]]
+    local function _Step(Generation: number)
+        local Now = os.clock()
+        local Root = _GetLiveRoot()
+        local Map = workspace:FindFirstChild('Map')
+        local Step = workspace:GetAttribute('Step')
+        local bChanged = not _Observed or _Observed.Root ~= Root or _Observed.Map ~= Map or _Observed.Step ~= Step
+        if bChanged then
+            _CancelStream()
+            local Previous = _Observed
+            _Observed = {Root=Root, Map=Map, Step=Step}
+            _Pending, _LastRoute, _SleighCache = nil, nil, nil
+            _NextBoardAt = 0
+            _NextAt = Now
+            if Previous and type(Step) == 'number' and type(Previous.Step) == 'number' and Step > Previous.Step then
+                _NextAt = Now + 0.75
+                _PresentCollector.Pause(0.75)
+                _SetStatus('伺服器已推進至階段 ' .. tostring(Step) .. '，等待下一個位置目標')
+            end
+        end
+        if not Root or not Map then
+            _SetStatus('等待進入回合並存活')
+            return
+        end
+        if _IsTransitioning() then
+            _CancelStream()
+            _Pending = nil
+            _PresentCollector.Pause(0.5)
+            _SetStatus('等待伺服器轉場完成')
+            return
+        end
+        if _Pending then
+            if _Pending.Target and (_Pending.Target.Parent ~= _Pending.Parent
+                or not _Pending.Target:IsDescendantOf(_Pending.Container)
+                or not _Pending.Container:IsDescendantOf(workspace)) then
+                _Pending = nil
+                _NextAt = Now + 0.5
+                _SetStatus('位置目標已移除，等待重新載入')
+            elseif Now >= _Pending.Deadline then
+                local Distance = (Root.Position - _Pending.Across.Position).Magnitude
+                _Pending = nil
+                _NextAt = Now + 4
+                _SetStatus(string.format('已抵達目標，伺服器階段尚未推進；距離出口 %.1f studs，稍後自動重試', Distance))
+            else
+                _PresentCollector.Pause(0.5)
+                if not _Pending.bCrossed and Now >= _Pending.CrossAt then
+                    _Move(Root, _Pending.Across)
+                    _Pending.bCrossed = true
+                    _SetStatus('已跨越目標邊界，等待伺服器推進階段')
+                end
+            end
+            return
+        end
+        if Now < _NextAt then return end
+        local Current, Reason = _ReadStep(Step)
+        if Generation ~= _Generation or not alive or not S.bAutoRegions then return end
+        if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or Step ~= workspace:GetAttribute('Step') then return end
+        if not Current then _SetStatus(Reason); return end
+        if Current.ToSleigh then _BoardSleigh(Root, Generation); return end
+        local Target, bLine, WaitReason = _FindTarget(Current, Map)
+        local bSnapshotEntrance = not Target and bLine
+            and type(Current.Line) == 'table' and Current.Line[1] == SNAPSHOT_ENTRANCE.Name
+        if not Target and not bSnapshotEntrance then
+            local Key = Current.Door or (type(Current.Line) == 'table' and Current.Line[1])
+            local Hint = Key and STREAM_POINTS[Key]
+            if Hint and workspace.StreamingEnabled then
+                _PresentCollector.Pause(0.5)
+                if not _EnsureStream(Hint, true) then return end
+            end
+            _SetStatus(WaitReason)
+            return
+        end
+        local Position = if Target then Target.Position else SNAPSHOT_ENTRANCE.Frame.Position
+        if not _EnsureStream(Position, false) then
+            _PresentCollector.Pause(0.5)
+            return
+        end
+        _Begin(Root, Map, Step, Target, bLine)
+    end
+
+    --[[
+        套用開關或設定載入的結果，取消舊的區域傳送等待。
+    ]]
+    function _RegionTravel.Apply()
+        _CancelStream()
+        _Generation = _Generation + 1
+        _Pending, _Observed, _LastRoute, _SleighCache = nil, nil, nil, nil
+        _NextAt, _Elapsed, _NextBoardAt = 0, 0, 0
+        _SetStatus(if S.bAutoRegions then '已開啟，等待可辨識的位置目標' else '已關閉')
+    end
+
+    --[[
+        每四分之一秒檢查任務狀態，更新由專屬 Heartbeat 連線呼叫。
+        @param DeltaTime 距離上一幀的秒數。
+    ]]
+    function _RegionTravel.Update(DeltaTime: number)
+        if not alive or not S.bAutoRegions or _bUpdating then return end
+        _Elapsed = _Elapsed + DeltaTime
+        if _Elapsed < 0.25 then return end
+        _Elapsed = 0
+        local Generation = _Generation
+        _bUpdating = true
+        local bSuccess, StepError = pcall(_Step, Generation)
+        _bUpdating = false
+        if Generation ~= _Generation then return end
+        if not bSuccess then
+            S.bAutoRegions = false
+            _RegionTravel.Apply()
+            _SetStatus('自動區域傳送已停止：' .. tostring(StepError))
+            local Control = Window and Window.Flags.TWR_bAutoRegions
+            if Control then Control:Set(false, true) end
+            if Window and not Window.bDestroyed then
+                Window:Notify({Title='自動區域傳送已停止', Content=tostring(StepError)})
+            end
+        end
+    end
+
+    --[[
+        維持獨立更新，避免共用迴圈中較早執行的功能出錯時阻斷自動區域傳送。
+        @param DeltaTime 距離上一幀的秒數。
+    ]]
+    local function _OnHeartbeat(DeltaTime: number)
+        if not alive then return end
+        if Window and Window.bDestroyed then _RegionTravel.Stop(); return end
+        _RegionTravel.Update(DeltaTime)
+    end
+
+    --[[
+        安裝此功能自己的更新連線；重複呼叫時沿用既有連線。
+    ]]
+    function _RegionTravel.Bind()
+        if _HeartbeatConnection then return end
+        _HeartbeatConnection = Run.Heartbeat:Connect(_OnHeartbeat)
+        table.insert(connections, _HeartbeatConnection)
+    end
+
+    --[[
+        卸載時關閉自動傳送並清除所有等待狀態。
+    ]]
+    function _RegionTravel.Stop()
+        if _HeartbeatConnection then
+            _HeartbeatConnection:Disconnect()
+            _HeartbeatConnection = nil
+        end
+        S.bAutoRegions = false
+        _RegionTravel.Apply()
+        _RegionTravel.Paragraph = nil
+    end
+end
+
+
 local function stop()
     if not alive then return end
+    _RegionTravel.Stop()
     _PresentCollector.Stop()
     _MouseLock.Stop()
     if cancelAdminGuard then cancelAdminGuard() end
@@ -1455,6 +1950,10 @@ local setupOK, setupError=pcall(function()
     toggle(items,'自動拾取聖誕禮物','bAutoPresents',
         '自動 TP 到活動禮物旁；等待伺服器拾取後返回原位置',_PresentCollector.Apply)
     _PresentCollector.Paragraph=items:CreateParagraph({Title='聖誕禮物拾取狀態',Content='已關閉'})
+    local travel=extras:CreateSection({Name='任務區域',Side='left'})
+    toggle(travel,'自動進入下一個區域','bAutoRegions',
+        '持續前往任務入口或出口；Boss 戰等待過關，最後登乘階段自動傳送到雪橇',_RegionTravel.Apply)
+    _RegionTravel.Paragraph=travel:CreateParagraph({Title='自動區域傳送狀態',Content='已關閉'})
     local boss=extras:CreateSection({Name='Butcher BOSS',Side='right'})
     toggle(boss,'跳過 Butcher 出場演出','SkipBossIntro',
         '略過本機鏡頭與操作限制；演出期間能否造成傷害仍由伺服器決定',updateBossIntro)
@@ -1490,6 +1989,7 @@ local setupOK, setupError=pcall(function()
         if S.Ammo then scanAmmo() end
         applyAdminGuard()
         _PresentCollector.Apply()
+        _RegionTravel.Apply()
     end
     local configTab=Window:CreateTab('設定','settings')
     local configSection=configTab:CreateSection({Name='設定保存與載入',Side='full'})
@@ -1521,7 +2021,7 @@ local setupOK, setupError=pcall(function()
             Content=success and '已載入並套用保存的設定。' or tostring(message)})
     end})
     applyConfiguration()
-    if alive then _PresentCollector.Bind(); _MouseLock.Bind() end
+    if alive then _PresentCollector.Bind(); _MouseLock.Bind(); _RegionTravel.Bind() end
     if alive and not Window.bDestroyed then Window:Notify({Title='已載入',Content='已套用保存設定；社群階層偵測可在設定分頁切換。'}) end
 end)
 if not setupOK then stop(); error(setupError) end
