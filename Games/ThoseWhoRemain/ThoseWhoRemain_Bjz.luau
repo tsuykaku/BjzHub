@@ -49,7 +49,7 @@ if Env.__TWR_BJZ then Env.__TWR_BJZ.Stop() end
 local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     FOV=180, Distance=1500, Visible=true, Head=true, ShowFOV=true,
     Extender=false, Limb='Head', LimbSize=5, LimbTransparency=.8, ResetDead=false,
-    Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true}
+    Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false}
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
 local adminContext,adminParagraph,cancelAdminGuard
@@ -904,8 +904,305 @@ local function copyDebug()
     warn('[TWR Debug] '..report)
     Window:Notify({Title='無法寫入剪貼簿',Content='Debug 已輸出至執行器主控台，可從主控台複製。'})
 end
+--[[
+    聖誕任務禮物的拾取控制器。快照確認目標位於 Ignore.Presents，
+    並由 RE 的 PresentTaken / {Present, By} 回報結果。
+    目標無 ProximityPrompt 且 CanTouch=false，未找到直接領取的客戶端協定。
+]]
+local _PresentCollector = {}
+do
+    local _Attempt
+    local _RetryAt = setmetatable({}, { __mode = 'k' })
+    local _Elapsed = 0
+    local _ReadyAt = 0
+    local _Collected = 0
+    local _Status = '已關閉'
+    local _LastResult = '等待拾取'
+
+    --[[
+        取得正在回合內存活的角色根部，避免移動大廳角色或重生中的角色。
+        @return 可移動的根部，未符合回合與存活條件時為 nil。
+    ]]
+    local function _GetRoot(): BasePart?
+        local GameStuff = RS:FindFirstChild('Game Stuff')
+        local Stage = GameStuff and GameStuff:FindFirstChild('StageName')
+        local TempStats = LP:FindFirstChild('TempStats')
+        local Spawned = TempStats and TempStats:FindFirstChild('Spawned')
+        local Character = LP.Character
+        local Humanoid = Character and Character:FindFirstChildOfClass('Humanoid')
+        local Root = Character and Character:FindFirstChild('HumanoidRootPart')
+        if Stage and Stage.Value == 'Game' and Spawned and Spawned.Value
+            and Humanoid and Humanoid.Health > 0 and Root and Root:IsA('BasePart')
+            and not Root.Anchored then
+            return Root
+        end
+        return nil
+    end
+
+    --[[
+        結束本次嘗試，角色仍位於本功能的落點附近時恢復原位置與速度。
+        重生、換地圖或其他功能已移走角色時，放棄舊位置。
+    ]]
+    local function _FinishAttempt()
+        local Attempt = _Attempt
+        _Attempt = nil
+        if not Attempt or not Attempt.Origin then return end
+        local Root = _GetRoot()
+        if Root ~= Attempt.Root or workspace:FindFirstChild('Map') ~= Attempt.Map
+            or (Root.Position - Attempt.Destination).Magnitude > 6 then return end
+        Root.CFrame = Attempt.Origin
+        Root.AssemblyLinearVelocity = Attempt.LinearVelocity
+        Root.AssemblyAngularVelocity = Attempt.AngularVelocity
+    end
+
+    --[[
+        同步開關並取消尚未完成的移動；可重複呼叫。
+    ]]
+    function _PresentCollector.Apply()
+        local bRestored, RestoreError = pcall(_FinishAttempt)
+        if not bRestored then _LastResult = '還原位置失敗：' .. tostring(RestoreError) end
+        _Status = if S.bAutoPresents then '等待活動禮物' else '已關閉'
+        _ReadyAt = 0
+    end
+
+    --[[
+        只接受快照中已確認的伺服器拾取回報，不將物件消失視為本機拾取成功。
+        @param Action 伺服器訊息名稱。
+        @param Payload PresentTaken 的禮物實例及拾取玩家。
+    ]]
+    local function _OnPresentTaken(Action, Payload)
+        if not alive or Action ~= 'PresentTaken' or type(Payload) ~= 'table'
+            or not _Attempt or _Attempt.bResolved or Payload.Present ~= _Attempt.Target then return end
+        _Attempt.bResolved = true
+        if Payload.By == LP then
+            _Collected = _Collected + 1
+            _LastResult = '伺服器已確認由你拾取'
+        else
+            _LastResult = '禮物已由其他玩家拾取'
+        end
+    end
+
+    --[[
+        訂閱原生拾取結果，由入口統一解除連線。
+    ]]
+    function _PresentCollector.Bind()
+        local Remote = RS:FindFirstChild('RE')
+        if Remote and Remote:IsA('RemoteEvent') then
+            table.insert(connections, Remote.OnClientEvent:Connect(_OnPresentTaken))
+        end
+    end
+
+    --[[
+        推進一個拾取步驟；每次僅處理一份禮物，逾時目標暫緩重試。
+    ]]
+    local function _Step()
+        local Now = os.clock()
+        local Root = _GetRoot()
+        local Ignore = workspace:FindFirstChild('Ignore')
+        local Folder = Ignore and Ignore:FindFirstChild('Presents')
+        if not Root or not Folder then
+            _FinishAttempt()
+            _Status = if Root then '等待活動禮物資料夾' else '等待進入回合並存活'
+            return
+        end
+        if _Attempt then
+            if Root ~= _Attempt.Root or Folder ~= _Attempt.Folder
+                or workspace:FindFirstChild('Map') ~= _Attempt.Map then
+                _FinishAttempt()
+                return
+            end
+            local bGone = _Attempt.Target.Parent ~= Folder or not _Attempt.Target.PrimaryPart
+            if bGone then _Attempt.GoneAt = _Attempt.GoneAt or Now end
+            if _Attempt.bResolved or (bGone and Now - _Attempt.GoneAt >= 0.2) then
+                if not _Attempt.bResolved then _LastResult = '目標已消失，未收到拾取者確認' end
+                _FinishAttempt()
+                _ReadyAt = Now + 0.15
+                _Status = '等待下一份活動禮物'
+            elseif Now >= _Attempt.Deadline then
+                _RetryAt[_Attempt.Target] = Now + 10
+                _LastResult = '拾取逾時，10 秒後重試此禮物'
+                _FinishAttempt()
+                _ReadyAt = Now + 0.15
+                _Status = '等待下一份活動禮物'
+            end
+            return
+        end
+        if Now < _ReadyAt then return end
+        local Target, Box
+        local Nearest = math.huge
+        for _, Present in ipairs(Folder:GetChildren()) do
+            if Present:IsA('Model') and Present.Name == 'ChristmasGift'
+                and (_RetryAt[Present] or 0) <= Now then
+                local Part = Present.PrimaryPart
+                if Part and Part:IsA('BasePart') then
+                    local Distance = (Part.Position - Root.Position).Magnitude
+                    if Distance < Nearest then Target, Box, Nearest = Present, Part, Distance end
+                end
+            end
+        end
+        if not Target then
+            _Status = '等待可拾取的活動禮物'
+            return
+        end
+        _Attempt = {
+            Target = Target, Root = Root, Folder = Folder, Map = workspace:FindFirstChild('Map'),
+            Deadline = Now + 2, bResolved = false,
+        }
+        if Nearest > 2.5 then
+            local Destination = Box.Position + Vector3.new(0, 1.5, 1.5)
+            _Attempt.Origin = Root.CFrame
+            _Attempt.Destination = Destination
+            _Attempt.LinearVelocity = Root.AssemblyLinearVelocity
+            _Attempt.AngularVelocity = Root.AssemblyAngularVelocity
+            Root.CFrame = CFrame.new(Destination) * Root.CFrame.Rotation
+            Root.AssemblyLinearVelocity = Vector3.zero
+            Root.AssemblyAngularVelocity = Vector3.zero
+            _Status = '已 TP 到禮物旁，等待伺服器拾取'
+        else
+            _Status = '已在禮物旁，等待伺服器拾取'
+        end
+    end
+
+    --[[
+        以固定頻率處理拾取與狀態顯示；呼叫端使用既有 Heartbeat 排程。
+        @param DeltaTime 距離上一幀的秒數。
+    ]]
+    function _PresentCollector.Update(DeltaTime: number)
+        _Elapsed = _Elapsed + DeltaTime
+        if _Elapsed < 0.1 then return end
+        _Elapsed = 0
+        if alive and S.bAutoPresents then
+            local bSuccess, StepError = pcall(_Step)
+            if not bSuccess then
+                S.bAutoPresents = false
+                _LastResult = tostring(StepError)
+                _PresentCollector.Apply()
+                local Control = Window and Window.Flags.TWR_bAutoPresents
+                if Control then Control:Set(false, true) end
+                if Window and not Window.bDestroyed then
+                    Window:Notify({Title='自動拾取已停止', Content=_LastResult})
+                end
+            end
+        end
+        if _PresentCollector.Paragraph then
+            _PresentCollector.Paragraph:Set('聖誕禮物拾取狀態',
+                string.format('%s\n已確認拾取：%d\n%s', _Status, _Collected, _LastResult))
+        end
+    end
+
+    --[[
+        卸載或初始化失敗時釋放本次移動；連線由入口統一清理。
+    ]]
+    function _PresentCollector.Stop()
+        S.bAutoPresents = false
+        _PresentCollector.Apply()
+        _RetryAt = setmetatable({}, { __mode = 'k' })
+        _PresentCollector.Paragraph = nil
+    end
+end
+
+
+--[[
+    等號鍵的游標控制。首次按鍵前由遊戲決定模式，卸載時交還控制。
+]]
+local _MouseLock = {}
+do
+    local UserInputService = game:GetService('UserInputService')
+    local GuiService = game:GetService('GuiService')
+    local RENDER_NAME = 'TWR_MouseLock_' .. tostring(LP.UserId)
+    local _Mode: Enum.MouseBehavior? = nil
+    local _Previous: Enum.MouseBehavior? = nil
+    local _Applied: Enum.MouseBehavior? = nil
+    local _bWriting = false
+    local _bFocused = true
+
+    --[[
+        只還原本功能最後寫入且仍然生效的滑鼠模式。
+    ]]
+    local function _Restore()
+        _bWriting = true
+        if _Previous and UserInputService.MouseBehavior == _Applied then
+            UserInputService.MouseBehavior = _Previous
+        end
+        _Previous, _Applied = nil, nil
+        _bWriting = false
+    end
+
+    --[[
+        維持選取的模式；文字輸入、Esc 選單與視窗失焦期間交還游標。
+    ]]
+    local function _Update()
+        if _bWriting or not alive or not _Mode then return end
+        if not _bFocused or GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() then
+            _Restore()
+            return
+        end
+        local Current = UserInputService.MouseBehavior
+        if Current ~= _Mode then
+            _Previous = _Previous or Current
+            _bWriting = true
+            UserInputService.MouseBehavior = _Mode
+            _Applied = _Mode
+            _bWriting = false
+        end
+    end
+
+    --[[
+        切換自由移動與中央鎖定，略過介面已處理的輸入。
+        @param Input 本次按下的按鍵。
+        @param bProcessed 是否已由介面處理。
+    ]]
+    local function _OnInput(Input: InputObject, bProcessed: boolean)
+        if not alive or bProcessed or Input.KeyCode ~= Enum.KeyCode.Equals
+            or not _bFocused or GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() then return end
+        local Current = _Mode or UserInputService.MouseBehavior
+        _Mode = if Current == Enum.MouseBehavior.LockCenter
+            then Enum.MouseBehavior.Default else Enum.MouseBehavior.LockCenter
+        _Update()
+    end
+
+    --[[
+        視窗失焦時暫停滑鼠接管。
+    ]]
+    local function _OnFocusReleased()
+        _bFocused = false
+        _Restore()
+    end
+
+    --[[
+        視窗重新取得焦點時套用先前選擇。
+    ]]
+    local function _OnFocused()
+        _bFocused = true
+        _Update()
+    end
+
+    --[[
+        安裝按鍵與屬性監聽，並在遊戲的相機更新之後套用模式。
+    ]]
+    function _MouseLock.Bind()
+        table.insert(connections, UserInputService.InputBegan:Connect(_OnInput))
+        table.insert(connections, UserInputService.WindowFocusReleased:Connect(_OnFocusReleased))
+        table.insert(connections, UserInputService.WindowFocused:Connect(_OnFocused))
+        table.insert(connections, UserInputService:GetPropertyChangedSignal('MouseBehavior'):Connect(_Update))
+        Run:BindToRenderStep(RENDER_NAME, Enum.RenderPriority.Last.Value + 1, _Update)
+    end
+
+    --[[
+        解除本實例的畫面綁定並還原滑鼠模式，可重複呼叫。
+    ]]
+    function _MouseLock.Stop()
+        _Mode = nil
+        Run:UnbindFromRenderStep(RENDER_NAME)
+        _Restore()
+    end
+end
+
+
 local function stop()
     if not alive then return end
+    _PresentCollector.Stop()
+    _MouseLock.Stop()
     if cancelAdminGuard then cancelAdminGuard() end
     releaseAutoAttack()
     Run:UnbindFromRenderStep(autoRenderName)
@@ -1155,10 +1452,14 @@ local setupOK, setupError=pcall(function()
     local items=extras:CreateSection({Name='物品與補給',Side='right'})
     toggle(items,'物品 ESP','Items','標示 workspace.Ignore.Items 裡的物品',updateItems)
     toggle(items,'無限能量飲料','Energy','持續設定本機角色 Drinked；效果依遊戲判定',updateEnergy)
+    toggle(items,'自動拾取聖誕禮物','bAutoPresents',
+        '自動 TP 到活動禮物旁；等待伺服器拾取後返回原位置',_PresentCollector.Apply)
+    _PresentCollector.Paragraph=items:CreateParagraph({Title='聖誕禮物拾取狀態',Content='已關閉'})
     local boss=extras:CreateSection({Name='Butcher BOSS',Side='right'})
     toggle(boss,'跳過 Butcher 出場演出','SkipBossIntro',
         '略過本機鏡頭與操作限制；演出期間能否造成傷害仍由伺服器決定',updateBossIntro)
     local system=tab:CreateSection({Name='控制',Side='right'})
+    system:CreateParagraph({Title='滑鼠鎖定切換',Content='按 = 切換自由滑鼠與中央鎖定；輸入文字或開啟 Esc 選單時暫停接管。'})
     system:CreateButton({Name='卸載並還原',Callback=stop})
     -- The library restores initial controls silently. Synchronize runtime settings
     -- explicitly so restored toggles also activate features, not only their UI.
@@ -1188,6 +1489,7 @@ local setupOK, setupError=pcall(function()
         applyStats(); updateLimbs(); updateItems(); updateEnergy(); updateBossIntro(); applyRendering()
         if S.Ammo then scanAmmo() end
         applyAdminGuard()
+        _PresentCollector.Apply()
     end
     local configTab=Window:CreateTab('設定','settings')
     local configSection=configTab:CreateSection({Name='設定保存與載入',Side='full'})
@@ -1219,6 +1521,7 @@ local setupOK, setupError=pcall(function()
             Content=success and '已載入並套用保存的設定。' or tostring(message)})
     end})
     applyConfiguration()
+    if alive then _PresentCollector.Bind(); _MouseLock.Bind() end
     if alive and not Window.bDestroyed then Window:Notify({Title='已載入',Content='已套用保存設定；社群階層偵測可在設定分頁切換。'}) end
 end)
 if not setupOK then stop(); error(setupError) end
@@ -1236,6 +1539,7 @@ connections[#connections+1]=Run.Heartbeat:Connect(function(dt)
     refillAmmo()
     updateBurstStatus(dt)
     updateAdminStatus(dt)
+    _PresentCollector.Update(dt)
     -- Keep our automation polling when 3D rendering is disabled.
     if S.Disable3D then updateAutoAttack(dt) end
     if S.Ammo and not inventory and os.clock()>=fallbackScanAt then
