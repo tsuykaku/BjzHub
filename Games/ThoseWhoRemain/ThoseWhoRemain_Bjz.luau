@@ -50,6 +50,7 @@ local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     FOV=180, Distance=1500, Visible=true, Head=true, ShowFOV=true,
     Extender=false, Limb='Head', LimbSize=5, LimbTransparency=.8, ResetDead=false,
     Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false, bAutoRegions=false}
+S.bFpsBoost = false
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
 local adminContext,adminParagraph,cancelAdminGuard
@@ -840,6 +841,428 @@ local function applyRendering()
     if success and S.Disable3D then clearVisualResources() end
     return success
 end
+--[[
+    可還原的客戶端畫面優化。只掃描 Map 與 Lighting，保留角色、互動與任務效果。
+    分批工作只在有待處理物件時運作；幀率統計沿用既有渲染回呼。
+]]
+local _FpsBoost = {}
+do
+    local MAX_PROPERTIES = 4096
+    local MAX_QUEUE = 512
+    local BATCH_SIZE = 64
+    local BATCH_SECONDS = 0.001
+    local POST_CLASSES = {BloomEffect=true, BlurEffect=true, SunRaysEffect=true, DepthOfFieldEffect=true}
+    local PROTECTED_NAMES = {
+        ['Checkpoint Doors']=true, RunwayLights=true, Interact=true,
+        ['Client Walls']=true, ['Infected Walls']=true,
+    }
+    local _bEnabled = false
+    local _bStopped = false
+    local _bChanging = false
+    local _bApplyAgain = false
+    local _Generation = 0
+    local _Worker
+    local _Map
+    local _Lighting
+    local _Connections = {}
+    local _MapConnections = {}
+    local _Records = setmetatable({}, {__mode='k'})
+    local _PropertyCount = 0
+    local _Processed = 0
+    local _Failures = 0
+    local _bLimited = false
+    local _Frames = {}
+    local _Queue = {}
+    local _Queued = setmetatable({}, {__mode='k'})
+    local _Head, _Tail = 1, 0
+    local _bRescan = false
+    local _LastText
+    local _SampleFrames, _SampleSeconds = 0, 0
+    local _CurrentFPS
+    local _OffWindows = {}
+    local _OffMap
+    local _BeforeMap
+    local _BeforeFPS
+    local _AfterFrames, _AfterSeconds = 0, 0
+    local _WarmUntil = 0
+    local _bRenderDisabled = false
+
+    --[[ 讀取屬性，供 pcall 隔離已移除物件或不支援的屬性。 ]]
+    local function _Read(Object, Key) return Object[Key] end
+
+    --[[ 寫入單一外觀屬性；不建立或銷毀遊戲物件。 ]]
+    local function _Write(Object, Key, Value) Object[Key] = Value end
+
+    --[[ 解除自己持有的連線，並清空容器。 ]]
+    local function _Disconnect(List)
+        for _, Connection in ipairs(List) do Connection:Disconnect() end
+        table.clear(List)
+    end
+
+    --[[ 只還原目前仍等於本功能最後寫入值的屬性，保留遊戲後續調整。 ]]
+    local function _RestoreObject(Object)
+        local Properties = _Records[Object]
+        if not Properties then return end
+        _Records[Object] = nil
+        for Key, Entry in pairs(Properties) do
+            _PropertyCount = _PropertyCount - 1
+            local bRead, Current = pcall(_Read, Object, Key)
+            if bRead and Current == Entry.Written then pcall(_Write, Object, Key, Entry.Before) end
+        end
+    end
+
+    --[[ 記錄原值後才寫入，確保屬性事件中關閉功能也能正確還原。 ]]
+    local function _Set(Object, Key, Value)
+        if not _bEnabled then return end
+        if Object ~= _Lighting and Object.Parent ~= _Lighting
+            and (not _Map or not Object:IsDescendantOf(_Map)) then return end
+        local Properties = _Records[Object]
+        if Properties and Properties[Key] then return end
+        local bRead, Before = pcall(_Read, Object, Key)
+        if not bRead then _Failures = _Failures + 1; return end
+        if Before == Value then return end
+        if _PropertyCount >= MAX_PROPERTIES then _bLimited = true; return end
+        if not Properties then Properties = {}; _Records[Object] = Properties end
+        Properties[Key] = {Before=Before, Written=Value}
+        _PropertyCount = _PropertyCount + 1
+        local Generation = _Generation
+        local bWritten = pcall(_Write, Object, Key, Value)
+        if Generation ~= _Generation or not _bEnabled then return end
+        if not bWritten then
+            _Failures = _Failures + 1
+            -- A setter may fail after changing the value; release it through the same restore path.
+            local bCurrent, Current = pcall(_Read, Object, Key)
+            if bCurrent and Current == Value then pcall(_Write, Object, Key, Before) end
+            if Generation ~= _Generation or not _bEnabled then return end
+            Properties[Key] = nil
+            _PropertyCount = _PropertyCount - 1
+            if next(Properties) == nil then _Records[Object] = nil end
+        end
+    end
+
+    --[[ 辨識地圖靜態外觀與背景裝飾；任務、互動及有 Humanoid 的模型保持原樣。 ]]
+    local function _Scope(Object)
+        if not _Map or _Map.Parent ~= workspace or not Object:IsDescendantOf(_Map) then return false, false end
+        local bDecorative = false
+        local Ancestor = Object
+        while Ancestor and Ancestor ~= _Map do
+            if PROTECTED_NAMES[Ancestor.Name] or Ancestor:GetAttribute('FpsBoostPreserve') == true
+                or Ancestor:IsA('ProximityPrompt') or Ancestor:IsA('ClickDetector') then return false, false end
+            if Ancestor:IsA('Model') and Ancestor:FindFirstChildOfClass('Humanoid') then return false, false end
+            if Ancestor.Name == 'Background' or Ancestor.Name == 'Vegetation' then bDecorative = true end
+            Ancestor = Ancestor.Parent
+        end
+        return true, bDecorative
+    end
+
+    --[[ 只套用渲染屬性；不變更 Material、物理、碰撞、光源亮度、霧或能見度設定。 ]]
+    local function _Process(Object)
+        _Processed = _Processed + 1
+        local Class = Object.ClassName
+        if Object == _Lighting then
+            _Set(Object, 'EnvironmentSpecularScale', 0)
+            return
+        end
+        if _Lighting and Object.Parent == _Lighting and POST_CLASSES[Class] then
+            local Name = string.lower(Object.Name)
+            if Name ~= 'blur' and not Name:find('damage',1,true) and not Name:find('fade',1,true)
+                and not Name:find('intro',1,true) and not Name:find('mission',1,true)
+                and Object:GetAttribute('FpsBoostPreserve') ~= true then _Set(Object, 'Enabled', false) end
+            return
+        end
+        if not (Object:IsA('BasePart') or Object:IsA('Light') or Class == 'ParticleEmitter'
+            or Class == 'Smoke' or Class == 'Sparkles') then return end
+        local bScoped, bDecorative = _Scope(Object)
+        if not bScoped then return end
+        if Object:IsA('BasePart') then
+            if not Object.Anchored or Object.Transparency >= 0.95 then return end
+            _Set(Object, 'CastShadow', false)
+            if bDecorative then
+                _Set(Object, 'Reflectance', 0)
+                if Class == 'MeshPart' then _Set(Object, 'RenderFidelity', Enum.RenderFidelity.Performance) end
+            end
+        elseif Object:IsA('Light') then
+            _Set(Object, 'Shadows', false)
+        elseif bDecorative then
+            -- Unknown fire, weather, weapon, loot and objective particles are deliberately left alone.
+            _Set(Object, 'Enabled', false)
+        end
+    end
+
+    --[[ 取消自己的工作；正在執行的工作透過版本檢查退出，不取消呼叫端。 ]]
+    local function _CancelWork()
+        _Generation = _Generation + 1
+        local Worker = _Worker
+        _Worker = nil
+        if Worker and Worker ~= coroutine.running() and coroutine.status(Worker) ~= 'dead' then pcall(task.cancel, Worker) end
+        table.clear(_Frames); table.clear(_Queue)
+        _Queued = setmetatable({}, {__mode='k'})
+        _Head, _Tail, _bRescan = 1, 0, false
+    end
+
+    --[[ 以深度優先堆疊逐步走訪，不建立整個 Workspace 的 GetDescendants 陣列。 ]]
+    local function _NextObject()
+        if _Head <= _Tail then
+            local Object = _Queue[_Head]
+            _Queue[_Head] = nil; _Head = _Head + 1
+            _Queued[Object] = nil
+            return Object
+        end
+        _Head, _Tail = 1, 0
+        while #_Frames > 0 do
+            local Frame = _Frames[#_Frames]
+            if not Frame.Children then
+                local bRead, Children = pcall(Frame.Object.GetChildren, Frame.Object)
+                Frame.Children = if bRead then Children else {}
+                if not bRead then _Failures = _Failures + 1 end
+                Frame.Index = 0
+                return Frame.Object
+            end
+            Frame.Index = Frame.Index + 1
+            local Child = Frame.Children[Frame.Index]
+            if Child then _Frames[#_Frames+1] = {Object=Child}
+            else _Frames[#_Frames] = nil end
+        end
+    end
+
+    --[[ 重新排入目前兩個範圍；Lighting 優先，且不重新擷取已持有屬性的原值。 ]]
+    local function _Seed()
+        if _Map and _Map.Parent == workspace then _Frames[#_Frames+1] = {Object=_Map} end
+        if _Lighting then _Frames[#_Frames+1] = {Object=_Lighting} end
+    end
+
+    --[[ 每批最多 64 個物件或約 1 ms，之後讓出執行權；沒有待辦工作時結束。 ]]
+    local function _Drain(Generation)
+        while _bEnabled and Generation == _Generation do
+            local Started = os.clock()
+            for _=1,BATCH_SIZE do
+                if not _bEnabled or Generation ~= _Generation then return end
+                local Object = _NextObject()
+                if not Object then
+                    if _bRescan then _bRescan = false; _Seed()
+                    else _Worker = nil; return end
+                else
+                    local bSuccess = pcall(_Process, Object)
+                    if not bSuccess then _Failures = _Failures + 1 end
+                end
+                if os.clock() - Started >= BATCH_SECONDS then break end
+            end
+            task.wait()
+        end
+    end
+
+    --[[ 待辦工作共用單一 coroutine，重複排程不建立第二個工作。 ]]
+    local function _Schedule()
+        if _bEnabled and not _Worker then _Worker = task.defer(_Drain, _Generation) end
+    end
+
+    --[[ 新增物件只排入候選外觀類型；有界佇列溢位時補做一次分批掃描。 ]]
+    local function _OnAdded(Object)
+        if not _bEnabled or _Queued[Object] then return end
+        local Class = Object.ClassName
+        if not (Object:IsA('BasePart') or Object:IsA('Light') or POST_CLASSES[Class]
+            or Class == 'ParticleEmitter' or Class == 'Smoke' or Class == 'Sparkles') then return end
+        if _Tail - _Head + 1 >= MAX_QUEUE then _bRescan = true; _Schedule(); return end
+        _Tail = _Tail + 1; _Queue[_Tail] = Object; _Queued[Object] = true
+        _Schedule()
+    end
+
+    --[[ 串流移出、銷毀或移到其他容器時，及時交還原有外觀並釋放記錄。 ]]
+    local function _OnRemoving(Object)
+        if _bEnabled then _RestoreObject(Object) end
+    end
+
+    --[[ 地圖更換時釋放舊連線與外觀，僅重新掃描新地圖和 Lighting。 ]]
+    local function _WatchMap(Map)
+        if not _bEnabled or Map == _Map then return end
+        _CancelWork()
+        _Disconnect(_MapConnections)
+        local OldMap = _Map
+        _Map = Map
+        if OldMap then
+            for Object in pairs(_Records) do
+                if Object:IsDescendantOf(OldMap) then _RestoreObject(Object) end
+            end
+        end
+        if Map then
+            _MapConnections[1] = Map.DescendantAdded:Connect(_OnAdded)
+            _MapConnections[2] = Map.DescendantRemoving:Connect(_OnRemoving)
+        end
+        _Seed(); _Schedule()
+    end
+
+    --[[ 只追蹤最上層 Map 的增刪，不監聽角色、子彈與整個 Workspace 的後代事件。 ]]
+    local function _OnWorldAdded(Object)
+        if _bEnabled and Object.Name == 'Map' then _WatchMap(Object) end
+    end
+
+    --[[ 移除目前地圖後停止舊掃描，等待新地圖。 ]]
+    local function _OnWorldRemoved(Object)
+        if _bEnabled and Object == _Map then _WatchMap(nil) end
+    end
+
+    --[[ 關閉時先斷開事件和工作，再還原仍由自己持有的屬性；可重複呼叫。 ]]
+    local function _Disable()
+        _bEnabled = false
+        _CancelWork()
+        _Disconnect(_Connections); _Disconnect(_MapConnections)
+        for Object in pairs(_Records) do _RestoreObject(Object) end
+        _Records = setmetatable({}, {__mode='k'})
+        _PropertyCount = 0
+        _Map, _Lighting = nil, nil
+        _BeforeMap = nil
+        table.clear(_OffWindows)
+        _OffMap = if _bStopped then nil else workspace:FindFirstChild('Map')
+        _SampleFrames, _SampleSeconds = 0, 0
+    end
+
+    --[[ 以近期同地圖的關閉狀態作為參考，避免跨地圖比較幀率。 ]]
+    local function _Baseline(Map)
+        if Map ~= _OffMap then return nil end
+        local Frames, Seconds = 0, 0
+        for _, Sample in ipairs(_OffWindows) do Frames = Frames + Sample.Frames; Seconds = Seconds + Sample.Seconds end
+        return if Seconds >= 3 then Frames / Seconds else nil
+    end
+
+    --[[ 初始化範圍事件；使用官方客戶端 API，任何初始化失敗由 Apply 統一清理。 ]]
+    local function _Enable()
+        assert(Run:IsClient(), 'FPS Boost 僅支援客戶端')
+        _bEnabled = true
+        _BeforeMap = workspace:FindFirstChild('Map')
+        _BeforeFPS = _Baseline(_BeforeMap)
+        _AfterFrames, _AfterSeconds = 0, 0
+        _SampleFrames, _SampleSeconds = 0, 0
+        _WarmUntil = os.clock() + 3
+        _Processed, _Failures, _bLimited = 0, 0, false
+        _Lighting = game:GetService('Lighting')
+        _Connections[1] = _Lighting.DescendantAdded:Connect(_OnAdded)
+        _Connections[2] = _Lighting.DescendantRemoving:Connect(_OnRemoving)
+        _Connections[3] = workspace.ChildAdded:Connect(_OnWorldAdded)
+        _Connections[4] = workspace.ChildRemoved:Connect(_OnWorldRemoved)
+        _Map = nil
+        _WatchMap(_BeforeMap)
+        -- An empty lobby still needs its Lighting pass.
+        if not _Map then _Seed(); _Schedule() end
+    end
+
+    --[[
+        提供實際渲染回呼統計與有界工作狀態；不把離線測試當成 FPS 改善證據。
+        @return 可供 UI 與 Debug 序列化的數值和狀態。
+    ]]
+    function _FpsBoost.GetStats()
+        return {
+            Enabled=_bEnabled, CurrentFPS=_CurrentFPS, BeforeFPS=_BeforeFPS,
+            AfterFPS=if _AfterSeconds > 0 then _AfterFrames/_AfterSeconds else nil,
+            AfterSampleSeconds=_AfterSeconds, OwnedProperties=_PropertyCount,
+            ProcessedObjects=_Processed, SkippedErrors=_Failures, PropertyLimit=MAX_PROPERTIES,
+            LimitReached=_bLimited, Pending=_Worker ~= nil, RenderingDisabled=_bRenderDisabled,
+        }
+    end
+
+    --[[ 狀態最多每秒更新一次；UI 已卸載或回呼失敗不影響既有渲染工作。 ]]
+    local function _Display()
+        local Paragraph = _FpsBoost.Paragraph
+        if not Paragraph then return end
+        local Stats = _FpsBoost.GetStats()
+        local Text = if _bEnabled then string.format('已啟用｜%d 項外觀調整%s%s',
+            _PropertyCount, if _Worker then '｜分批套用中' else '',
+            if _bLimited then '｜已達記錄上限' else '') else '已關閉，外觀已交還遊戲'
+        if _bRenderDisabled then Text = Text .. '\n3D 渲染已關閉，暫停 FPS 比較'
+        else
+            Text = Text .. string.format('\n目前 FPS：%s｜開啟前：%s｜優化後：%s',
+                if _CurrentFPS then tostring(math.floor(_CurrentFPS+0.5)) else '等待取樣',
+                if _BeforeFPS then tostring(math.floor(_BeforeFPS+0.5)) else '資料不足',
+                if Stats.AfterFPS then tostring(math.floor(Stats.AfterFPS+0.5)) else '等待暖機與套用完成')
+                .. '\n參考值，請在相同場景與視角比較'
+        end
+        if _Failures > 0 then Text = Text .. '\n已略過不支援或已移除的物件：' .. tostring(_Failures) end
+        if Text == _LastText then return end
+        _LastText = Text
+        pcall(Paragraph.Set, Paragraph, 'FPS Boost 狀態', Text)
+    end
+
+    --[[
+        沿用既有每幀回呼，只累計時間與幀數；不在此掃描場景或建立連線。
+        @param DeltaTime 實際渲染幀間隔，單位為秒；無效值會略過。
+    ]]
+    function _FpsBoost.Sample(DeltaTime)
+        if _bStopped or not alive or type(DeltaTime) ~= 'number' or DeltaTime ~= DeltaTime
+            or DeltaTime <= 0 or DeltaTime >= math.huge then return end
+        if S.Disable3D then
+            if not _bRenderDisabled then
+                _bRenderDisabled = true; _CurrentFPS, _BeforeFPS = nil, nil
+                _AfterFrames, _AfterSeconds = 0, 0
+                _SampleFrames, _SampleSeconds = 0, 0
+                table.clear(_OffWindows); _Display()
+            end
+            return
+        end
+        if _bRenderDisabled then _bRenderDisabled = false; _WarmUntil = os.clock() + 3 end
+        _SampleFrames = _SampleFrames + 1
+        _SampleSeconds = _SampleSeconds + DeltaTime
+        if _SampleSeconds < 1 then return end
+        local Frames, Seconds = _SampleFrames, _SampleSeconds
+        _SampleFrames, _SampleSeconds = 0, 0
+        _CurrentFPS = Frames / Seconds
+        local Map = workspace:FindFirstChild('Map')
+        if not _bEnabled then
+            if Map ~= _OffMap then
+                table.clear(_OffWindows); _OffMap = Map
+                _BeforeFPS = nil; _AfterFrames, _AfterSeconds = 0, 0
+            end
+            _OffWindows[#_OffWindows+1] = {Frames=Frames, Seconds=Seconds}
+            if #_OffWindows > 5 then table.remove(_OffWindows,1) end
+        else
+            if Map ~= _BeforeMap then
+                _BeforeMap, _BeforeFPS = Map, nil
+                _AfterFrames, _AfterSeconds = 0, 0; _WarmUntil = os.clock() + 3
+            end
+            if not _Worker and os.clock() >= _WarmUntil then
+                _AfterFrames = _AfterFrames + Frames; _AfterSeconds = _AfterSeconds + Seconds
+            end
+        end
+        _Display()
+    end
+
+    --[[ 套用 Toggle 或載入設定，序列化重入切換，失敗時只停用 FPS Boost。 ]]
+    function _FpsBoost.Apply()
+        if _bChanging then _bApplyAgain = true; return end
+        _bChanging = true
+        repeat
+            _bApplyAgain = false
+            local bWanted = not _bStopped and alive and S.bFpsBoost == true
+            if bWanted ~= _bEnabled then
+                if bWanted then
+                    local bSuccess, Message = pcall(_Enable)
+                    if not bSuccess then
+                        S.bFpsBoost = false; _Disable()
+                        local Control = Window and Window.Flags and Window.Flags.TWR_bFpsBoost
+                        if Control then pcall(Control.Set, Control, false, true) end
+                        if Window and not Window.bDestroyed then
+                            pcall(Window.Notify, Window, {Title='FPS Boost 已停止', Content=tostring(Message)})
+                        end
+                    end
+                else _Disable() end
+            end
+        until not _bApplyAgain
+        _bChanging = false
+        _Display()
+    end
+
+    --[[ 卸載或部分初始化失敗時停止工作、還原外觀並釋放 UI 引用。 ]]
+    function _FpsBoost.Stop()
+        _bStopped = true
+        S.bFpsBoost = false
+        _FpsBoost.Apply()
+        _FpsBoost.Paragraph = nil
+        _LastText = nil
+        _BeforeMap, _OffMap, _BeforeFPS, _CurrentFPS = nil, nil, nil, nil
+        _SampleFrames, _SampleSeconds, _AfterFrames, _AfterSeconds = 0, 0, 0, 0
+        table.clear(_OffWindows)
+    end
+end
+
+
 local function collectDebug()
     local success,file=pcall(Client.GetPlayerFile)
     if not success or type(file)~='table' then file={} end
@@ -867,6 +1290,7 @@ local function collectDebug()
             SuppressedExtraEffects=optimization.SuppressedFX,SuppressedExtraHUD=optimization.SuppressedHUD,
             RemovedInstances=optimization.RemovedInstances,LiveVisualInstances=visualCount,CacheSeconds=.05,
             ESPWhile3DDisabled=false},
+        FpsBoost=_FpsBoost.GetStats(),
         Burst={Enabled=S.FastBurst,ExtraShots=S.ExtraShots,
             CoreAvailable=nativeFireCore~=nil,CoreSource=burstResolveStatus,
             NormalProjectiles=burstDiag.Base,AdditionalCalls=burstDiag.Calls,
@@ -1825,6 +2249,7 @@ end
 
 local function stop()
     if not alive then return end
+    _FpsBoost.Stop()
     _RegionTravel.Stop()
     _PresentCollector.Stop()
     _MouseLock.Stop()
@@ -2118,6 +2543,7 @@ local setupOK, setupError=pcall(function()
         applyStats(); updateLimbs(); updateItems(); updateEnergy(); updateBossIntro(); applyRendering()
         if S.Ammo then scanAmmo() end
         applyAdminGuard()
+        _FpsBoost.Apply()
         _PresentCollector.Apply()
         _RegionTravel.Apply()
     end
@@ -2130,6 +2556,9 @@ local setupOK, setupError=pcall(function()
     adminSection:CreateButton({Name='重新檢查伺服器玩家',Callback=function()
         applyAdminGuard(); adminStatusTime=1; updateAdminStatus(0)
     end})
+    toggle(configSection,'自動提高幀數','bFpsBoost',
+        '降低場景裝飾、陰影與後製負擔；關閉時還原外觀，保留角色與任務效果',_FpsBoost.Apply)
+    _FpsBoost.Paragraph=configSection:CreateParagraph({Title='FPS Boost 狀態',Content='準備收集幀率參考值…'})
     renderControl=toggle(configSection,'關閉 3D 渲染','Disable3D',
         '停止繪製 3D 場景；保留介面，關閉此開關即可恢復',applyRendering)
     configSection:CreateButton({Name='複製 Debug 資訊',Callback=copyDebug})
@@ -2159,6 +2588,7 @@ if not alive then return end
 -- Both frame boundaries and shot callbacks use the same cheap live-table refill.
 Run:BindToRenderStep(autoRenderName,Enum.RenderPriority.Input.Value+1,function(dt)
     if not alive then return end
+    _FpsBoost.Sample(dt)
     refillAmmo()
     if not S.Disable3D then updateAutoAttack(dt) end
 end)
