@@ -1267,6 +1267,15 @@ do
         Size=Vector3.new(19.4012413,11.5000076,1.20003295),
     }
 
+    --[[
+        快照 Map.Checkpoint Doors.Exfil.Bounds；只在跑道入口物件缺失時提供定位資料。
+    ]]
+    local RUNWAY_ENTRANCE = {
+        Frame=CFrame.new(4379.2002,35.369915,10.5999317,
+            -1.1920929e-07,0,1.00000012,0,1,0,-1.00000012,0,-1.1920929e-07),
+        Size=Vector3.new(19.3999977,11.5000076,1.20003295),
+    }
+
     local _StreamRequest
     local _SleighCache
     local _NextBoardAt = 0
@@ -1452,6 +1461,31 @@ do
         end
         _NextAt = Now + 1
         _SetStatus('已定位至 MAZE 入口（Maze1／'
+            .. (if Target then '即時位置' else '快照位置') .. '），等待伺服器推進階段')
+    end
+
+    --[[
+        第二次整頓裝備後，在 GET TO THE RUNWAY 階段定位至跑道入口。
+        沿用既有移動與禮物暫停方法，每秒重新確認入口位置，直到伺服器推進階段。
+        @param Root 目前回合內存活的角色根部；暫停禮物後重新確認角色。
+        @param Target 即時 Exfil.Bounds；nil 或已移除時使用 RUNWAY_ENTRANCE。
+        @param Now 本次輪詢時間，下一次定位至少間隔一秒。
+    ]]
+    local function _EnterRunway(Root: BasePart, Target: BasePart?, Now: number)
+        _PresentCollector.Pause(1.25)
+        Root = _GetLiveRoot()
+        if not Root or not alive or not S.bAutoRegions or workspace:GetAttribute('Step') ~= 9 then return end
+        if Target and not Target:IsDescendantOf(workspace) then Target = nil end
+        local Frame = if Target then Target.CFrame else RUNWAY_ENTRANCE.Frame
+        local Size = if Target then Target.Size else RUNWAY_ENTRANCE.Size
+        local Humanoid = Root.Parent:FindFirstChildOfClass('Humanoid')
+        local StandingHeight = math.max(3, Humanoid.HipHeight + Root.Size.Y * 0.5)
+        local Position = (Frame * CFrame.new(0, -Size.Y * 0.5 + StandingHeight, 0)).Position
+        if (Root.Position - Position).Magnitude > 0.5 then
+            _Move(Root, CFrame.new(Position) * Root.CFrame.Rotation)
+        end
+        _NextAt = Now + 1
+        _SetStatus('已定位至 GET TO THE RUNWAY 入口（Exfil／'
             .. (if Target then '即時位置' else '快照位置') .. '），等待伺服器推進階段')
     end
 
@@ -1687,6 +1721,15 @@ do
                 return
             end
             _EnterFirstMaze(Root, Target, Now)
+            return
+        end
+        if Step == 9 and Current.Door == 'Exfil' and Current.Objective == 'GET TO THE RUNWAY' then
+            local Position = if Target then Target.Position else RUNWAY_ENTRANCE.Frame.Position
+            if not _EnsureStream(Position, false) then
+                _PresentCollector.Pause(0.5)
+                return
+            end
+            _EnterRunway(Root, Target, Now)
             return
         end
         local bSnapshotEntrance = not Target and bLine
