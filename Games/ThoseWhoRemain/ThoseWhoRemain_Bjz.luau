@@ -1501,6 +1501,46 @@ do
     end
 
     --[[
+        最後一區等待雪橇時，每秒定位至聖誕老人右側 4 studs，沿用目前朝向。
+        來源為原生 Client.Santa 與 Gui.Mission 的 Santa 標籤及 HumanoidRootPart。
+        僅選取 Workspace 內的聖誕老人，排除雪橇上的模型；不修改登乘或過關狀態。
+        @param Root 本次回合內存活的角色根部；暫停禮物後重新確認角色。
+        @param Now 本次輪詢時間，下一次定位至少間隔一秒。
+    ]]
+    local function _WaitNearSanta(Root: BasePart, Now: number)
+        _PresentCollector.Pause(1.25)
+        Root = _GetLiveRoot()
+        if not Root or not alive or not S.bAutoRegions or workspace:GetAttribute('Step') ~= 10 then return end
+        _NextAt = Now + 1
+        local DeckIndex = Root.Parent:GetAttribute('SleighDeck')
+        if type(DeckIndex) == 'number' and DeckIndex > 0 then
+            _SetStatus('伺服器已確認登上雪橇')
+            return
+        end
+        local Ignore = workspace:FindFirstChild('Ignore')
+        local Sleigh = Ignore and Ignore:FindFirstChild('MissionSleigh')
+        local SantaRoot
+        local Nearest = math.huge
+        for _, Santa in ipairs(game:GetService('CollectionService'):GetTagged('Santa')) do
+            if Santa:IsA('Model') and Santa ~= Root.Parent and Santa:IsDescendantOf(workspace)
+                and not (Sleigh and Santa:IsDescendantOf(Sleigh)) then
+                local Part = Santa:FindFirstChild('HumanoidRootPart')
+                if Part and Part:IsA('BasePart') then
+                    local Distance = (Part.Position - Root.Position).Magnitude
+                    if Distance < Nearest then SantaRoot, Nearest = Part, Distance end
+                end
+            end
+        end
+        if not SantaRoot then
+            _SetStatus('等待聖誕老人載入，之後自動傳送到旁邊')
+            return
+        end
+        local Position = (SantaRoot.CFrame * CFrame.new(4, 0, 0)).Position
+        _Move(Root, CFrame.new(Position) * Root.CFrame.Rotation)
+        _SetStatus('持續定位在聖誕老人旁，等待雪橇開放登乘')
+    end
+
+    --[[
         依原生 SleighPath 的甲板判斷登乘位置，使用移動中雪橇的即時座標。
         @param Root 目前回合內存活的角色根部。
         @param Generation 本次更新所屬的開關版本。
@@ -1635,6 +1675,10 @@ do
         if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or Step ~= workspace:GetAttribute('Step') then return end
         if not Current then _SetStatus(Reason); return end
         if Current.ToSleigh then _BoardSleigh(Root, Generation); return end
+        if Step == 10 and Current.Objective == 'HOLD OUT FOR THE SLEIGH' then
+            _WaitNearSanta(Root, Now)
+            return
+        end
         local Target, bLine, WaitReason = _FindTarget(Current, Map)
         if Step == 3 and Current.Door == 'Maze1' then
             local Position = if Target then Target.Position else FIRST_MAZE_ENTRANCE.Frame.Position
