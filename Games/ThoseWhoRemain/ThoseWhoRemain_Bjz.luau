@@ -1258,6 +1258,15 @@ do
         Size=Vector3.new(98.5841064,394,8),
     }
 
+    --[[
+        提供的快照 Map.Checkpoint Doors.Maze1.Bounds；只用於第一個迷宮入口未出現時的定位。
+    ]]
+    local FIRST_MAZE_ENTRANCE = {
+        Frame=CFrame.new(325.357697,12.0483437,204.043289,
+            0.439169705,0,0.898404121,0,1,0,-0.898404121,0,0.439169705),
+        Size=Vector3.new(19.4012413,11.5000076,1.20003295),
+    }
+
     local _StreamRequest
     local _SleighCache
     local _NextBoardAt = 0
@@ -1419,6 +1428,31 @@ do
         Root.CFrame = Destination
         Root.AssemblyLinearVelocity = Vector3.zero
         Root.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    --[[
+        第二區補給完成、伺服器進入階段 3 後，持續定位至第一個迷宮入口。
+        重用既有移動與禮物暫停方法；入口尚未載入時使用快照，不修改伺服器階段。
+        @param Root 目前回合內存活的角色根部；暫停禮物後重新確認角色。
+        @param Target 即時 Maze1.Bounds；nil 或已移除時使用 FIRST_MAZE_ENTRANCE。
+        @param Now 本次輪詢的時間，下一次定位至少間隔一秒。
+    ]]
+    local function _EnterFirstMaze(Root: BasePart, Target: BasePart?, Now: number)
+        _PresentCollector.Pause(1.25)
+        Root = _GetLiveRoot()
+        if not Root or not alive or not S.bAutoRegions or workspace:GetAttribute('Step') ~= 3 then return end
+        if Target and not Target:IsDescendantOf(workspace) then Target = nil end
+        local Frame = if Target then Target.CFrame else FIRST_MAZE_ENTRANCE.Frame
+        local Size = if Target then Target.Size else FIRST_MAZE_ENTRANCE.Size
+        local Humanoid = Root.Parent:FindFirstChildOfClass('Humanoid')
+        local StandingHeight = math.max(3, Humanoid.HipHeight + Root.Size.Y * 0.5)
+        local Position = (Frame * CFrame.new(0, -Size.Y * 0.5 + StandingHeight, 0)).Position
+        if (Root.Position - Position).Magnitude > 0.5 then
+            _Move(Root, CFrame.new(Position) * Root.CFrame.Rotation)
+        end
+        _NextAt = Now + 1
+        _SetStatus('已定位至 MAZE 入口（Maze1／'
+            .. (if Target then '即時位置' else '快照位置') .. '），等待伺服器推進階段')
     end
 
     --[[
@@ -1602,6 +1636,15 @@ do
         if not Current then _SetStatus(Reason); return end
         if Current.ToSleigh then _BoardSleigh(Root, Generation); return end
         local Target, bLine, WaitReason = _FindTarget(Current, Map)
+        if Step == 3 and Current.Door == 'Maze1' then
+            local Position = if Target then Target.Position else FIRST_MAZE_ENTRANCE.Frame.Position
+            if not _EnsureStream(Position, false) then
+                _PresentCollector.Pause(0.5)
+                return
+            end
+            _EnterFirstMaze(Root, Target, Now)
+            return
+        end
         local bSnapshotEntrance = not Target and bLine
             and type(Current.Line) == 'table' and Current.Line[1] == SNAPSHOT_ENTRANCE.Name
         if not Target and not bSnapshotEntrance then
