@@ -52,10 +52,12 @@ local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false, bAutoRegions=false}
 S.bFpsBoost = false
 S.bElfKingTeleport = false
+S.ElfKingDirection = '前'
 S.ElfKingRightDistance = 100
 S.bFinalAreaTeleport = false
 S.FinalAreaForwardDistance = 50
 S.FinalAreaUpDistance = 75
+S.FinalAreaBackDistance = 50
 S.bAutoSanta = false
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
@@ -1559,14 +1561,17 @@ local function _GetLiveRoot(): BasePart?
     return nil
 end
 
---[[ 交接角色移動前解除最後區域固定位置；控制器建立後才會設定。 ]]
-local _ReleaseFinalAreaHold
+--[[ 交接角色移動前解除活動固定位置；控制器建立後才會設定。 ]]
+local _ReleaseActivityHold
 
 --[[
     最後防守區上空定位的移動優先權判斷，由移動控制器初始化；nil 表示控制器尚未就緒。
     禮物與聖誕老人功能藉此讓出控制，不依賴未查證的重生點場景路徑。
 ]]
 local _IsFinalAreaHoldRequested
+
+--[[ 活動固定位置的共用優先權判斷，讓禮物拾取避開 Elf King 與最後防守的定位。 ]]
+local _IsActivityHoldRequested
 
 --[[
     聖誕任務禮物的拾取控制器。快照確認目標位於 Ignore.Presents，
@@ -1602,12 +1607,12 @@ do
 
     --[[
         結束暫時的拾取移動，讓手動區域傳送優先控制角色。
-        最後防守期間保留上空定位；實際區域位移仍由移動呼叫端解除懸浮。
+        活動固定定位期間保留位置；實際區域位移仍由移動呼叫端解除懸浮。
         @param Seconds 暫停自動尋找下一份禮物的秒數。
     ]]
     function _PresentCollector.Pause(Seconds: number)
-        if _ReleaseFinalAreaHold and not (_IsFinalAreaHoldRequested and _IsFinalAreaHoldRequested()) then
-            _ReleaseFinalAreaHold(true)
+        if _ReleaseActivityHold and not (_IsActivityHoldRequested and _IsActivityHoldRequested()) then
+            _ReleaseActivityHold(true)
         end
         _FinishAttempt()
         _ReadyAt = math.max(_ReadyAt, os.clock() + Seconds)
@@ -1658,12 +1663,12 @@ do
 
     --[[
         推進一個拾取步驟；每次僅處理一份禮物，逾時目標暫緩重試。
-        最後防守區固定上空定位期間取消已持有的拾取，並暫停選取新禮物。
+        活動固定定位期間取消已持有的拾取，並暫停選取新禮物。
     ]]
     local function _Step()
-        if _IsFinalAreaHoldRequested and _IsFinalAreaHoldRequested() then
+        if _IsActivityHoldRequested and _IsActivityHoldRequested() then
             _FinishAttempt()
-            _Status = '最後防守期間暫停拾取，保持最後區域的設定位置'
+            _Status = '活動固定定位期間暫停拾取，保持設定位置'
             return
         end
         local Now = os.clock()
@@ -1714,8 +1719,8 @@ do
             _Status = '等待可拾取的活動禮物'
             return
         end
-        if _ReleaseFinalAreaHold then
-            _ReleaseFinalAreaHold(true)
+        if _ReleaseActivityHold then
+            _ReleaseActivityHold(true)
             Root = _GetLiveRoot()
             if not Root or Target.Parent ~= Folder or Target.PrimaryPart ~= Box then return end
             Nearest = (Box.Position-Root.Position).Magnitude
@@ -2100,7 +2105,7 @@ do
         @param Destination 要抵達的位置與朝向。
     ]]
     local function _Move(Root: BasePart, Destination: CFrame)
-        if _ReleaseFinalAreaHold then _ReleaseFinalAreaHold(false) end
+        if _ReleaseActivityHold then _ReleaseActivityHold(false) end
         Root.CFrame = Destination
         Root.AssemblyLinearVelocity = Vector3.zero
         Root.AssemblyAngularVelocity = Vector3.zero
@@ -2460,8 +2465,8 @@ end
 
 --[[
     Elf King 重生傳送、最後區域重生傳送與聖誕老人跟隨皆為獨立開關；固定位置優先。
-    最後防守區記錄進入／重生時的落點與朝向，先水平往前，再於下一次模擬前垂直往上。
-    兩段均直接傳送，完成後保持固定位置；只在新角色、新地圖或重新套用設定時重啟。
+    Elf King 可選前後左右並固定位置；最後區域依重生朝向依序往前、往上、往後。
+    各段直接傳送，完成後保持固定位置；只在新角色、新地圖或重新套用設定時重啟。
     沿用既有 AlignPosition、PreSimulation 與可還原的 Humanoid／角色碰撞控制。
     2026-12-19：沿用本次已查證的 sUNC／Pesde 選型，不新增 Executor API 或通用控制器。
     https://docs.sunc.io/
@@ -2487,10 +2492,8 @@ do
     local _SantaObserved
     --[[ 記錄穩定的重生落點與朝向；重新套用距離時保留，不以已傳送的位置累加。 ]]
     local _FinalSpawn
-    --[[ 持有兩段傳送與固定位置的資源；nil 表示沒有接管角色物理。 ]]
+    --[[ 持有目前活動傳送與固定位置的資源；nil 表示沒有接管角色物理。 ]]
     local _Hold
-    --[[ 物理回呼的錯誤交由低頻更新顯示並停用功能，清理不等待 UI 更新。 ]]
-    local _HoldError
 
     --[[
         判斷最後區域重生傳送是否應取得移動優先權。
@@ -2499,6 +2502,17 @@ do
     _IsFinalAreaHoldRequested = function()
         return not _bStopped and alive and S.bFinalAreaTeleport == true
             and workspace:GetAttribute('Mode') == 'SaveChristmas' and workspace:GetAttribute('Step') == 10
+    end
+
+    --[[
+        判斷目前活動是否要求固定位置，供拾取與共享物理控制器共用。
+        @return true 表示目前活動階段的固定位置開關已啟用；false 表示讓出移動控制。
+    ]]
+    _IsActivityHoldRequested = function()
+        return not _bStopped and alive
+            and workspace:GetAttribute('Mode') == 'SaveChristmas'
+            and ((S.bElfKingTeleport == true and workspace:GetAttribute('Step') == 5)
+                or (S.bFinalAreaTeleport == true and workspace:GetAttribute('Step') == 10))
     end
 
     --[[
@@ -2609,7 +2623,7 @@ do
         檢查角色是否仍在本功能最近下達的位置附近，避免覆蓋外部傳送。
         @param Hold 本次固定位置狀態。
         @param Root 目前角色根部。
-        @return true 表示仍持有此位置；false 表示應交還移動控制。
+        @return true 表示仍位於最近目標附近；false 表示位置已明顯偏離。
     ]]
     local function _OwnHoldPosition(Hold, Root)
         return (Root.Position-Hold.LastPosition).Magnitude <= 12
@@ -2617,13 +2631,14 @@ do
     end
 
     --[[
-        釋放兩段傳送與固定位置；只還原本功能持有的物理與碰撞狀態。
+        釋放活動傳送與固定位置；只還原本功能持有的物理與碰撞狀態。
         @param bRestore true 表示仍持有位置時返回重生基準；false 表示保留外部傳送或階段交接的位置。
+        @param Controller 限制要釋放的控制器；省略時釋放目前持有者，供區域傳送交接。
     ]]
-    local function _ReleaseHold(bRestore)
+    local function _ReleaseHold(bRestore, Controller)
         local Hold = _Hold
+        if not Hold or (Controller and Hold.Controller ~= Controller) then return end
         _Hold = nil
-        if not Hold then return end
         if Hold.Physics then Hold.Physics:Disconnect(); Hold.Physics = nil end
         if Hold.Added then Hold.Added:Disconnect(); Hold.Added = nil end
         if Hold.Align then pcall(_WriteHold, Hold.Align, 'Enabled', false); pcall(destroyOwned, Hold.Align) end
@@ -2643,8 +2658,9 @@ do
         end
         table.clear(Hold.Parts)
     end
+    _ElfKingTeleport.Release = _ReleaseHold
     _FinalAreaTeleport.Release = _ReleaseHold
-    _ReleaseFinalAreaHold = _ReleaseHold
+    _ReleaseActivityHold = _ReleaseHold
 
     --[[
         暫停角色部件碰撞並記錄原值；不變更地圖、怪物或 Anchored。
@@ -2662,17 +2678,35 @@ do
     end
 
     --[[
-        以重生時的水平朝向計算前進點，再以世界垂直方向計算最終位置。
+        以重生朝向計算各段目標；Elf King 使用選定水平方向，最後區域依序前、上、後。
         @param Spawn 已記錄的重生落點與朝向。
-        @return 第一段水平傳送的 CFrame，保留重生朝向。
-        @return 第二段垂直傳送的 CFrame，不累加目前角色位置。
+        @param Controller 目前取得固定位置的活動控制器。
+        @return 第一段直接傳送的 CFrame。
+        @return 第二段目標；Elf King 與第一段相同，不另外執行。
+        @return 最後固定位置；所有座標皆從原始重生基準計算。
+        使用範例：
+        ```lua
+        -- 前提：Spawn 為目前回合已記錄的重生點，三段距離已套用。
+        local Ahead, Above, Destination = _Destinations(Spawn, _FinalAreaTeleport)
+        -- 依序傳送至 Ahead、Above、Destination，最後才保持 Destination。
+        ```
     ]]
-    local function _Destinations(Spawn)
-        local Look = Spawn.Frame.LookVector
-        local Forward = Vector3.new(Look.X, 0, Look.Z)
-        assert(Forward.Magnitude > 0.001, '無法取得重生時的水平朝向')
-        local Ahead = Spawn.Frame+Forward.Unit*S.FinalAreaForwardDistance
-        return Ahead, Ahead+Vector3.new(0, S.FinalAreaUpDistance, 0)
+    local function _Destinations(Spawn, Controller)
+        local Direction = Spawn.Frame.LookVector
+        if Controller == _ElfKingTeleport then
+            if S.ElfKingDirection == '後' then Direction = -Direction
+            elseif S.ElfKingDirection == '左' then Direction = -Spawn.Frame.RightVector
+            elseif S.ElfKingDirection == '右' then Direction = Spawn.Frame.RightVector end
+        end
+        local Horizontal = Vector3.new(Direction.X, 0, Direction.Z)
+        assert(Horizontal.Magnitude > 0.001, '無法取得重生時的水平方向')
+        if Controller == _ElfKingTeleport then
+            local Destination = Spawn.Frame+Horizontal.Unit*S.ElfKingRightDistance
+            return Destination, Destination, Destination
+        end
+        local Ahead = Spawn.Frame+Horizontal.Unit*S.FinalAreaForwardDistance
+        local Above = Ahead+Vector3.new(0, S.FinalAreaUpDistance, 0)
+        return Ahead, Above, Above-Horizontal.Unit*S.FinalAreaBackDistance
     end
 
     --[[
@@ -2682,25 +2716,29 @@ do
     ]]
     local function _CanHold(Hold)
         local Root = _GetLiveRoot()
-        return _Hold == Hold and _IsFinalAreaHoldRequested() and Root == Hold.Root
+        return _Hold == Hold and _IsActivityHoldRequested() and Hold.Step == workspace:GetAttribute('Step') and Root == Hold.Root
             and Hold.Map == workspace:FindFirstChild('Map') and _CanMove(Root)
             and Root.Parent:FindFirstChildOfClass('Humanoid') == Hold.Humanoid
             and not _RegionTravel.IsTransitioning() and not _RegionTravel.IsBusy()
     end
 
     --[[
-        第一段已完成後才執行第二段；之後只維持同一個固定位置。
-        外部已移走角色時釋放且不自動重試，避免與其他功能互相拉扯。
+        最後區域每次模擬前只執行下一段傳送，確保前、上、後順序；完成後保持位置。
+        Elf King 的目標不追蹤怪物；受推動而明顯偏離時直接回到固定目標。
+        重生、階段交接與其他活動取得控制時釋放；最後區域保留既有外部傳送讓位行為。
         @param Hold 本次固定位置狀態。
         使用範例：
         ```lua
-        -- 前提：_StartHold 已直接完成水平傳送，Hold.Phase 為 1。
-        _HoldPhysics(Hold) -- 下一次 PreSimulation 才垂直上移，Phase 改為 2。
+        -- 前提：最後區域 Hold 已完成第一段往前傳送。
+        _HoldPhysics(Hold) -- 只往上移，Phase 變為 2。
+        _HoldPhysics(Hold) -- 下一次模擬前才往後移，Phase 變為 3。
         ```
     ]]
     local function _HoldPhysics(Hold)
         if _Hold ~= Hold then return end
-        if not _CanHold(Hold) or not _OwnHoldPosition(Hold, Hold.Root) then _ReleaseHold(false); return end
+        if not _CanHold(Hold) then _ReleaseHold(false); return end
+        local bOwnPosition = _OwnHoldPosition(Hold, Hold.Root)
+        if not bOwnPosition and Hold.Controller ~= _ElfKingTeleport then _ReleaseHold(false); return end
         if Hold.Error then error(Hold.Error) end
         assert(Hold.Humanoid.EvaluateStateMachine == false, 'Humanoid 物理控制已變更，已停止固定位置')
         assert(Hold.Align.Parent and Hold.Attachment.Parent, '固定位置約束已移除')
@@ -2715,36 +2753,45 @@ do
             end
             if _Hold ~= Hold then return end
         end
+        local Frame
         if Hold.Phase == 1 then
-            Hold.PreviousPosition, Hold.LastPosition = Hold.LastPosition, Hold.Destination.Position
-            Hold.Align.Position = Hold.Destination.Position
-            Hold.Root.CFrame = Hold.Destination
+            Frame, Hold.Phase = Hold.Above, 2
+        elseif Hold.Phase == 2 then
+            Frame, Hold.Phase = Hold.Destination, 3
+        elseif Hold.Controller == _ElfKingTeleport and not bOwnPosition then
+            Frame = Hold.Destination
+        end
+        if Frame then
+            Hold.LastPosition, Hold.PreviousPosition = Frame.Position, Frame.Position
+            Hold.Align.Position = Frame.Position
+            Hold.Root.CFrame = Frame
             if _Hold ~= Hold then return end
             Hold.Root.AssemblyLinearVelocity, Hold.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-            Hold.Phase = 2
-            Hold.PreviousPosition = Hold.LastPosition
         end
     end
 
     --[[
-        建立可清理的固定位置資源並直接完成第一段水平傳送；上移留待下一次模擬前執行。
+        建立共享且可清理的活動固定位置資源；Elf King 直接固定，最後區域分三步完成。
         @param Spawn 已確認穩定且屬於目前角色與地圖的重生落點。
-        @return true 表示第一段已完成；false 表示初始化期間角色或活動狀態已改變。
+        @param Controller 目前取得固定位置的 Elf King 或最後區域控制器。
+        @return true 表示已直接完成第一段；false 表示初始化期間角色或活動狀態已改變。
         使用範例：
         ```lua
         -- 前提：Spawn 為目前最後防守區的穩定重生落點，距離已經套用。
-        if _StartHold(Spawn) then
-            -- 此時只完成往前傳送；下一次 PreSimulation 才往上傳送。
+        if _StartHold(Spawn, _FinalAreaTeleport) then
+            -- 此時只完成往前；後續兩次 PreSimulation 分別往上、往後。
         end
         ```
     ]]
-    local function _StartHold(Spawn)
+    local function _StartHold(Spawn, Controller)
         assert(Run.PreSimulation and type(Run.PreSimulation.Connect) == 'function', '目前無法使用 PreSimulation 固定位置')
         local Root = Spawn.Root
         local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
         assert(Human and type(Human.EvaluateStateMachine) == 'boolean', '目前無法接管 Humanoid 地面物理控制')
-        local Ahead, Destination = _Destinations(Spawn)
-        local Hold = {Root=Root, Map=Spawn.Map, Origin=Spawn.Frame, Destination=Destination, Phase=0,
+        local bElfKing = Controller == _ElfKingTeleport
+        local Ahead, Above, Destination = _Destinations(Spawn, Controller)
+        local Hold = {Controller=Controller, Step=workspace:GetAttribute('Step'), Root=Root, Map=Spawn.Map,
+            Origin=Spawn.Frame, Above=Above, Destination=Destination, Phase=0,
             LastPosition=Root.Position, PreviousPosition=Root.Position, Parts={}, PartCount=0,
             Humanoid=Human, bEvaluateStateMachine=Human.EvaluateStateMachine}
         _Hold = Hold
@@ -2752,10 +2799,10 @@ do
         assert(Human.EvaluateStateMachine == false, '無法暫停 Humanoid 地面物理控制')
         Hold.Attachment = newOwned('Attachment', Root)
         if _Hold ~= Hold then destroyOwned(Hold.Attachment); return false end
-        Hold.Attachment.Name = 'TwrFinalAreaAttachment'
+        Hold.Attachment.Name = if bElfKing then 'TwrElfKingAttachment' else 'TwrFinalAreaAttachment'
         Hold.Align = newOwned('AlignPosition', Root)
         if _Hold ~= Hold then destroyOwned(Hold.Align); return false end
-        Hold.Align.Name = 'TwrFinalAreaHold'
+        Hold.Align.Name = if bElfKing then 'TwrElfKingHold' else 'TwrFinalAreaHold'
         Hold.Align.Enabled = false
         Hold.Align.Mode = Enum.PositionAlignmentMode.OneAttachment
         Hold.Align.Attachment0 = Hold.Attachment
@@ -2779,9 +2826,9 @@ do
         --[[ 模擬前依序上移與維持固定位置；錯誤時立即釋放資源。 ]]
         Hold.Physics = Run.PreSimulation:Connect(function()
             local bSuccess, Message = pcall(_HoldPhysics, Hold)
-            if not bSuccess then _HoldError = tostring(Message); _ReleaseHold(true) end
+            if not bSuccess then Controller._HoldError = tostring(Message); _ReleaseHold(true) end
         end)
-        if not _CanHold(Hold) or not _OwnHoldPosition(Hold, Root) or Spawn ~= _FinalSpawn then
+        if not _CanHold(Hold) or not _OwnHoldPosition(Hold, Root) or Spawn ~= (if bElfKing then _ElfSpawn else _FinalSpawn) then
             _ReleaseHold(false)
             return false
         end
@@ -2790,7 +2837,8 @@ do
         if _Hold ~= Hold then return false end
         Root.AssemblyLinearVelocity, Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
         Hold.Align.Enabled = true
-        Hold.Phase, Spawn.bStarted = 1, true
+        Hold.Phase, Spawn.bStarted = if bElfKing then 3 else 1, true
+        if bElfKing then Hold.PreviousPosition = Hold.LastPosition end
         return true
     end
 
@@ -2815,63 +2863,74 @@ do
     end
 
     --[[
-        同步 Elf King 的獨立開關與右移距離；同一角色重新調整時沿用原重生基準。
-        關閉只取消後續自動傳送，不改變角色目前位置。
+        同步 Elf King 的獨立開關、方向與距離；同一角色重新調整時沿用原重生基準。
+        沿用 ElfKingRightDistance 保存距離以相容舊設定，新增方向未保存時預設為前。
+        關閉時釋放固定位置，仍持有原位置時返回重生基準。
     ]]
     function _ElfKingTeleport.Apply()
         if _bStopped then S.bElfKingTeleport = false end
+        _ReleaseHold(not S.bElfKingTeleport, _ElfKingTeleport)
         S.ElfKingRightDistance = _Distance(S.ElfKingRightDistance, 100)
+        if S.ElfKingDirection ~= '前' and S.ElfKingDirection ~= '後'
+            and S.ElfKingDirection ~= '左' and S.ElfKingDirection ~= '右' then S.ElfKingDirection = '前' end
         if not _IsElfKingPhase() or (_ElfSpawn and (_ElfSpawn.Root ~= _GetLiveRoot()
             or _ElfSpawn.Map ~= workspace:FindFirstChild('Map'))) then
             _ElfSpawn = nil
         elseif S.bElfKingTeleport and _ElfSpawn then
-            _ElfSpawn.bMoved = false
+            _ElfSpawn.bStarted = false
         end
-        _ElfElapsed = 0
+        _ElfElapsed, _ElfKingTeleport._HoldError = 0, nil
         _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', if S.bElfKingTeleport then '等待 Elf King 階段進入／重生' else '已關閉')
     end
 
     --[[
-        等待重生落點穩定後，依當時的水平右方直接傳送一次；不接管角色物理。
+        等待重生落點穩定後，依設定方向直接傳送並保持固定位置；重生後重新記錄。
         @param Now 單調時間，供落點與朝向穩定等待使用。
         使用範例：
         ```lua
         S.bElfKingTeleport = true
+        S.ElfKingDirection = '前'
         S.ElfKingRightDistance = 100
         _ElfKingTeleport.Apply()
-        -- 在 Step 5 等待重生落點穩定後，獨立更新會直接往右傳送 100 studs。
+        -- 在 Step 5 重生後往前傳送 100 studs，保持位置至重生或關閉。
         ```
     ]]
     local function _TeleportElfKing(Now)
+        if _ElfKingTeleport._HoldError then
+            local Message = _ElfKingTeleport._HoldError
+            _ElfKingTeleport._HoldError = nil
+            error(Message)
+        end
         if not _IsElfKingPhase() then
+            _ReleaseHold(false, _ElfKingTeleport)
             _ElfSpawn = nil
             _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', '等待 KILL THE ELF KING 階段')
             return
         end
         local Root, Map = _GetLiveRoot(), workspace:FindFirstChild('Map')
         if not Root or not Map then
+            _ReleaseHold(false, _ElfKingTeleport)
             _ElfSpawn = nil
             _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', '等待進入回合並存活')
             return
         end
-        if _ElfSpawn and _ElfSpawn.bMoved then
-            _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', string.format('已從重生點往右傳送 %d studs，等待下次重生', S.ElfKingRightDistance))
-            return
-        end
-        -- 等待期間保留拾取的還原順序，避免把禮物位置記錄為重生點。
-        _PresentCollector.Pause(0.5)
-        if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or not _IsElfKingPhase() then return end
         if not _CanMove(Root) or _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy() then
+            _ReleaseHold(false, _ElfKingTeleport)
             _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', '等待轉場、出場演出與角色狀態穩定')
             return
         end
+        if _Hold and _Hold.Controller ~= _ElfKingTeleport then _ReleaseHold(false) end
         if not _ElfSpawn then
-            _ElfSpawn = {Root=Root, Map=Map, Frame=Root.CFrame, ReadyAt=Now+SPAWN_SETTLE_SECONDS, bCaptured=false, bMoved=false}
+            _ReleaseHold(false, _ElfKingTeleport)
+            _PresentCollector.Apply()
+            if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or not _IsElfKingPhase() then return end
+            _ElfSpawn = {Root=Root, Map=Map, Frame=Root.CFrame, ReadyAt=Now+SPAWN_SETTLE_SECONDS, bCaptured=false, bStarted=false}
         end
         local Spawn = _ElfSpawn
         if not Spawn.bCaptured then
             local Frame = Root.CFrame
             if (Root.Position-Spawn.Frame.Position).Magnitude > 1
+                or (Frame.LookVector-Spawn.Frame.LookVector).Magnitude > 0.01
                 or (Frame.RightVector-Spawn.Frame.RightVector).Magnitude > 0.01 then
                 Spawn.Frame, Spawn.ReadyAt = Frame, Now+SPAWN_SETTLE_SECONDS
             end
@@ -2881,30 +2940,30 @@ do
             end
             Spawn.bCaptured = true
         end
-        local Right = Spawn.Frame.RightVector
-        Right = Vector3.new(Right.X, 0, Right.Z)
-        assert(Right.Magnitude > 0.001, '無法取得重生時的水平右方')
-        Root.CFrame = Spawn.Frame+Right.Unit*S.ElfKingRightDistance
-        Root.AssemblyLinearVelocity, Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-        Spawn.bMoved = true
-        _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', string.format('已從重生點往右傳送 %d studs，等待下次重生', S.ElfKingRightDistance))
+        if not _Hold and not Spawn.bStarted then
+            if not _StartHold(Spawn, _ElfKingTeleport) then return end
+        end
+        _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', if _Hold then
+            string.format('已從重生點往%s傳送 %d studs，保持固定位置', S.ElfKingDirection, S.ElfKingRightDistance)
+            else '已讓出移動控制；等待下次重生或重新套用開關')
     end
 
     --[[
-        同步獨立開關與兩段距離；重設設定沿用原始重生基準，不從空中位置繼續偏移。
+        同步獨立開關與三段距離；重設設定沿用原始重生基準，不從空中位置繼續偏移。
         停用時釋放並在仍持有位置的情況下返回基準；舊閃避旗標不會啟用本功能。
     ]]
     function _FinalAreaTeleport.Apply()
         if _bStopped then S.bFinalAreaTeleport = false end
-        _ReleaseHold(not S.bFinalAreaTeleport)
+        _ReleaseHold(not S.bFinalAreaTeleport, _FinalAreaTeleport)
         S.FinalAreaForwardDistance = _Distance(S.FinalAreaForwardDistance, 50)
         S.FinalAreaUpDistance = _Distance(S.FinalAreaUpDistance, 75)
+        S.FinalAreaBackDistance = _Distance(S.FinalAreaBackDistance, 50)
         if not _IsFinalAreaHoldRequested() then
             _FinalSpawn = nil
         elseif _FinalSpawn then
             _FinalSpawn.bStarted = false
         end
-        _FinalElapsed, _HoldError = 0, nil
+        _FinalElapsed, _FinalAreaTeleport._HoldError = 0, nil
         _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', if S.bFinalAreaTeleport then '等待最後區域進入／重生' else '已關閉')
     end
 
@@ -2913,21 +2972,26 @@ do
         @param Now 單調時間，供重生落點穩定等待使用。
     ]]
     local function _TeleportFinalArea(Now)
-        if _HoldError then local Message = _HoldError; _HoldError = nil; error(Message) end
+        if _FinalAreaTeleport._HoldError then
+            local Message = _FinalAreaTeleport._HoldError
+            _FinalAreaTeleport._HoldError = nil
+            error(Message)
+        end
         local Root, Map = _GetLiveRoot(), workspace:FindFirstChild('Map')
         if not _IsFinalAreaHoldRequested() or not Root or not Map then
-            _ReleaseHold(false)
+            _ReleaseHold(false, _FinalAreaTeleport)
             _FinalSpawn = nil
             _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', if Root and Map then '等待最後防守區域' else '等待進入回合並存活')
             return
         end
         if not _CanMove(Root) or _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy() then
-            _ReleaseHold(false)
+            _ReleaseHold(false, _FinalAreaTeleport)
             _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', '等待最後區域轉場完成與角色可移動')
             return
         end
+        if _Hold and _Hold.Controller ~= _FinalAreaTeleport then _ReleaseHold(false) end
         if not _FinalSpawn or _FinalSpawn.Root ~= Root or _FinalSpawn.Map ~= Map then
-            _ReleaseHold(false)
+            _ReleaseHold(false, _FinalAreaTeleport)
             _PresentCollector.Apply()
             if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or not _IsFinalAreaHoldRequested() then return end
             _FinalSpawn = {Root=Root, Map=Map, Frame=Root.CFrame, ReadyAt=Now+SPAWN_SETTLE_SECONDS, bCaptured=false, bStarted=false}
@@ -2945,11 +3009,12 @@ do
             _FinalSpawn.bCaptured = true
         end
         if not _Hold and not _FinalSpawn.bStarted then
-            if not _StartHold(_FinalSpawn) then return end
+            if not _StartHold(_FinalSpawn, _FinalAreaTeleport) then return end
         end
         local Message = if not _Hold then '已讓出移動控制；等待下次重生或重新套用開關'
             elseif _Hold.Phase == 1 then string.format('已往前 %d studs，接著往上傳送', S.FinalAreaForwardDistance)
-            else string.format('已依序往前 %d studs、往上 %d studs，保持固定位置', S.FinalAreaForwardDistance, S.FinalAreaUpDistance)
+            elseif _Hold.Phase == 2 then string.format('已往上 %d studs，接著往後傳送 %d studs', S.FinalAreaUpDistance, S.FinalAreaBackDistance)
+            else string.format('已依序往前 %d、往上 %d、往後 %d studs，保持固定位置', S.FinalAreaForwardDistance, S.FinalAreaUpDistance, S.FinalAreaBackDistance)
         _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', Message)
     end
 
@@ -2999,7 +3064,7 @@ do
     end
 
     --[[
-        低頻處理重生偵測與狀態；第二段傳送由 PreSimulation 依序執行。
+        低頻處理重生偵測與狀態；第二、三段由各次 PreSimulation 依序執行。
         @param DeltaTime 這次更新經過的秒數。
     ]]
     function _FinalAreaTeleport.Update(DeltaTime)
@@ -3018,7 +3083,7 @@ do
         _SantaFollow.Paragraph, _SantaFollow._LastStatus = nil, nil
     end
 
-    --[[ 關閉 Elf King 重生傳送並釋放舊角色與介面引用；不變更目前位置。 ]]
+    --[[ 關閉 Elf King 重生傳送，釋放固定位置、角色狀態與介面引用。 ]]
     function _ElfKingTeleport.Stop()
         S.bElfKingTeleport = false
         _ElfKingTeleport.Apply()
@@ -3059,7 +3124,7 @@ do
         _SantaFollow.Stop()
         _ElfKingTeleport.Stop()
         _FinalAreaTeleport.Stop()
-        if _ReleaseFinalAreaHold == _FinalAreaTeleport.Release then _ReleaseFinalAreaHold = nil end
+        if _ReleaseActivityHold == _FinalAreaTeleport.Release then _ReleaseActivityHold = nil end
     end
 end
 
@@ -3335,13 +3400,22 @@ local setupOK, setupError=pcall(function()
         '最後防守跟隨聖誕老人；啟用最後區域重生傳送時讓出移動控制',_SantaFollow.Apply)
     _SantaFollow.Paragraph=SantaSection:CreateParagraph({Title='聖誕老人傳送狀態',Content='已關閉'})
     local ElfKingSection=Activities:CreateSection({Name='Elf King 重生傳送',Side='left'})
-    toggle(ElfKingSection,'Elf King 重生後往右傳送','bElfKingTeleport',
-        '僅 KILL THE ELF KING 階段；依重生朝向往右直接傳送一次',_ElfKingTeleport.Apply)
+    toggle(ElfKingSection,'Elf King 重生傳送並固定位置','bElfKingTeleport',
+        '僅 KILL THE ELF KING 階段；以重生朝向傳送後固定位置，重生時重新定位',_ElfKingTeleport.Apply)
     --[[
-        調整 Elf King 區域相對重生朝向的水平右移距離。
-        @param Value 往右距離，範圍 0–1000 studs。
+        選擇相對重生朝向的傳送方向；重新計算時沿用原始重生位置。
+        @param Value 前、後、左、右其中一項；預設為前。
     ]]
-    ElfKingSection:CreateSlider({Name='往右傳送距離',Flag='TWR_ElfKingRightDistance',Range={0,1000},Increment=1,
+    ElfKingSection:CreateDropdown({Name='傳送方向',Flag='TWR_ElfKingDirection',Options={'前','後','左','右'},
+        CurrentOption=S.ElfKingDirection,Callback=function(Value)
+            S.ElfKingDirection=Value
+            _ElfKingTeleport.Apply()
+        end})
+    --[[
+        調整 Elf King 相對重生位置的水平距離；沿用舊距離旗標保存設定。
+        @param Value 傳送距離，範圍 0–1000 studs。
+    ]]
+    ElfKingSection:CreateSlider({Name='傳送距離',Flag='TWR_ElfKingRightDistance',Range={0,1000},Increment=1,
         CurrentValue=S.ElfKingRightDistance,Suffix=' studs',Callback=function(Value)
             S.ElfKingRightDistance=Value
             _ElfKingTeleport.Apply()
@@ -3349,7 +3423,7 @@ local setupOK, setupError=pcall(function()
     _ElfKingTeleport.Paragraph=ElfKingSection:CreateParagraph({Title='Elf King 重生傳送狀態',Content='已關閉'})
     local FinalAreaSection=Activities:CreateSection({Name='最後區域重生傳送',Side='right'})
     toggle(FinalAreaSection,'最後區域重生傳送','bFinalAreaTeleport',
-        '最後防守進入／重生後，依序往前、往上直接傳送並保持固定位置',_FinalAreaTeleport.Apply)
+        '最後防守進入／重生後，依序往前、往上、往後傳送並固定位置',_FinalAreaTeleport.Apply)
     --[[
         調整第一段水平前進距離，沿用已記錄的重生位置與朝向。
         @param Value 第一段往前距離，範圍 0–1000 studs。
@@ -3366,6 +3440,15 @@ local setupOK, setupError=pcall(function()
     FinalAreaSection:CreateSlider({Name='再往上傳送距離',Flag='TWR_FinalAreaUpDistance',Range={0,1000},Increment=1,
         CurrentValue=S.FinalAreaUpDistance,Suffix=' studs',Callback=function(Value)
             S.FinalAreaUpDistance=Value
+            _FinalAreaTeleport.Apply()
+        end})
+    --[[
+        調整第三段相對重生朝向的往後距離，等上移完成才執行。
+        @param Value 第三段往後距離，範圍 0–1000 studs，預設 50。
+    ]]
+    FinalAreaSection:CreateSlider({Name='最後往後傳送距離',Flag='TWR_FinalAreaBackDistance',Range={0,1000},Increment=1,
+        CurrentValue=S.FinalAreaBackDistance,Suffix=' studs',Callback=function(Value)
+            S.FinalAreaBackDistance=Value
             _FinalAreaTeleport.Apply()
         end})
     _FinalAreaTeleport.Paragraph=FinalAreaSection:CreateParagraph({Title='最後區域重生傳送狀態',Content='已關閉'})
