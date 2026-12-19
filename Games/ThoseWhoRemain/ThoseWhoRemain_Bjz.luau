@@ -51,8 +51,11 @@ local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     Extender=false, Limb='Head', LimbSize=5, LimbTransparency=.8, ResetDead=false,
     Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false, bAutoRegions=false}
 S.bFpsBoost = false
-S.bAutoDodge = false
-S.DodgeDistance = 40
+S.bElfKingTeleport = false
+S.ElfKingRightDistance = 100
+S.bFinalAreaTeleport = false
+S.FinalAreaForwardDistance = 50
+S.FinalAreaUpDistance = 75
 S.bAutoSanta = false
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
@@ -1556,8 +1559,8 @@ local function _GetLiveRoot(): BasePart?
     return nil
 end
 
---[[ 交接角色移動前解除懸浮；控制器建立後才會設定，其他功能不依賴其啟用。 ]]
-local _ReleaseDodge
+--[[ 交接角色移動前解除最後區域固定位置；控制器建立後才會設定。 ]]
+local _ReleaseFinalAreaHold
 
 --[[
     最後防守區上空定位的移動優先權判斷，由移動控制器初始化；nil 表示控制器尚未就緒。
@@ -1603,8 +1606,8 @@ do
         @param Seconds 暫停自動尋找下一份禮物的秒數。
     ]]
     function _PresentCollector.Pause(Seconds: number)
-        if _ReleaseDodge and not (_IsFinalAreaHoldRequested and _IsFinalAreaHoldRequested()) then
-            _ReleaseDodge(true)
+        if _ReleaseFinalAreaHold and not (_IsFinalAreaHoldRequested and _IsFinalAreaHoldRequested()) then
+            _ReleaseFinalAreaHold(true)
         end
         _FinishAttempt()
         _ReadyAt = math.max(_ReadyAt, os.clock() + Seconds)
@@ -1660,7 +1663,7 @@ do
     local function _Step()
         if _IsFinalAreaHoldRequested and _IsFinalAreaHoldRequested() then
             _FinishAttempt()
-            _Status = '最後防守期間暫停拾取，保持重生點上空定位'
+            _Status = '最後防守期間暫停拾取，保持最後區域的設定位置'
             return
         end
         local Now = os.clock()
@@ -1711,8 +1714,8 @@ do
             _Status = '等待可拾取的活動禮物'
             return
         end
-        if _ReleaseDodge then
-            _ReleaseDodge(true)
+        if _ReleaseFinalAreaHold then
+            _ReleaseFinalAreaHold(true)
             Root = _GetLiveRoot()
             if not Root or Target.Parent ~= Folder or Target.PrimaryPart ~= Box then return end
             Nearest = (Box.Position-Root.Position).Magnitude
@@ -2097,7 +2100,7 @@ do
         @param Destination 要抵達的位置與朝向。
     ]]
     local function _Move(Root: BasePart, Destination: CFrame)
-        if _ReleaseDodge then _ReleaseDodge(false) end
+        if _ReleaseFinalAreaHold then _ReleaseFinalAreaHold(false) end
         Root.CFrame = Destination
         Root.AssemblyLinearVelocity = Vector3.zero
         Root.AssemblyAngularVelocity = Vector3.zero
@@ -2373,7 +2376,7 @@ do
     end
 
     --[[
-        只讀取區域移動優先權；戰鬥、防守與補給階段允許獨立閃避。
+        只讀取區域移動優先權；防守與補給階段讓出移動控制。
         @return true 表示入口、出口、轉場或雪橇登乘正在取得角色控制權。
     ]]
     function _RegionTravel.IsBusy()
@@ -2456,42 +2459,45 @@ end
 
 
 --[[
-    聖誕老人跟隨與上方懸浮各自持有開關；最後防守的固定定位優先於跟隨與禮物拾取。
-    以怪物根部往上計算高度，預設 40、可調至 500 studs；暫停 Humanoid 物理後懸浮，解除時還原。
-    最後防守區以進入／重生時的實際角色落點為基準，固定直接傳送至其上方 500 studs。
-    沿用原生 AlignPosition 與 PreSimulation，不固定 Anchored、不修改地圖或怪物碰撞。
-    2026-12-19：sUNC 未列 noclip／teleport API；Pesde 搜尋 noclip／character controller
-    未找到適合既有 Humanoid 的方案，rewind 僅適用自訂模擬，因此修正現有適配層。
+    Elf King 重生傳送、最後區域重生傳送與聖誕老人跟隨皆為獨立開關；固定位置優先。
+    最後防守區記錄進入／重生時的落點與朝向，先水平往前，再於下一次模擬前垂直往上。
+    兩段均直接傳送，完成後保持固定位置；只在新角色、新地圖或重新套用設定時重啟。
+    沿用既有 AlignPosition、PreSimulation 與可還原的 Humanoid／角色碰撞控制。
+    2026-12-19：沿用本次已查證的 sUNC／Pesde 選型，不新增 Executor API 或通用控制器。
     https://docs.sunc.io/
     https://pesde.dev/packages/zense/rewind/0.1.0/any
-    https://create.roblox.com/docs/reference/engine/classes/Humanoid#EvaluateStateMachine
-    https://create.roblox.com/docs/workspace/raycasting
-    https://create.roblox.com/docs/physics/mover-constraints
+    https://create.roblox.com/docs/workspace/cframes
     https://create.roblox.com/docs/reference/engine/classes/AlignPosition
 ]]
 local _SantaFollow = {}
-local _AutoDodge = {}
+local _ElfKingTeleport = {}
+local _FinalAreaTeleport = {}
 local _MovementAutomation = {}
 do
     local UPDATE_SECONDS = 0.2
-    local FINAL_AREA_HEIGHT = 500
     local SPAWN_SETTLE_SECONDS = 0.25
+    local MAX_DISTANCE = 1000
+    local MAX_CHARACTER_PARTS = 128
     local _HeartbeatConnection
     local _bStopped = false
     local _SantaElapsed, _SantaNextAt = 0, 0
-    local _DodgeElapsed, _DodgeNextAt = 0, 0
+    local _ElfElapsed, _FinalElapsed = 0, 0
+    --[[ Elf King 區域的實際重生位置與朝向；每個角色／地圖／階段重新記錄。 ]]
+    local _ElfSpawn
     local _SantaObserved
-    --[[
-        最後區域的角色落點；只在進入／重生時記錄，升空後不再累加高度。
-    ]]
+    --[[ 記錄穩定的重生落點與朝向；重新套用距離時保留，不以已傳送的位置累加。 ]]
     local _FinalSpawn
+    --[[ 持有兩段傳送與固定位置的資源；nil 表示沒有接管角色物理。 ]]
+    local _Hold
+    --[[ 物理回呼的錯誤交由低頻更新顯示並停用功能，清理不等待 UI 更新。 ]]
+    local _HoldError
 
     --[[
-        判斷自動閃避是否應改為最後防守區的固定上空定位。
-        @return true 表示已啟用閃避且目前為已查證的最後防守階段；false 表示沿用其他移動規則。
+        判斷最後區域重生傳送是否應取得移動優先權。
+        @return true 表示獨立開關已啟用且目前為最後防守階段；false 表示讓出控制。
     ]]
     _IsFinalAreaHoldRequested = function()
-        return not _bStopped and alive and S.bAutoDodge == true
+        return not _bStopped and alive and S.bFinalAreaTeleport == true
             and workspace:GetAttribute('Mode') == 'SaveChristmas' and workspace:GetAttribute('Step') == 10
     end
 
@@ -2553,7 +2559,7 @@ do
             _SetStatus(_SantaFollow, '聖誕老人傳送狀態', '等待進入回合並存活'); return
         end
         if not _SantaFollow.IsBusy() then
-            _SetStatus(_SantaFollow, '聖誕老人傳送狀態', if _IsFinalAreaHoldRequested() then '最後防守優先固定在重生點上方 500 studs'
+            _SetStatus(_SantaFollow, '聖誕老人傳送狀態', if _IsFinalAreaHoldRequested() then '最後區域重生傳送優先，保持設定位置'
                 elseif Step == 11 then '雪橇已開放登乘，已停止跟隨'
                 else '等待最後防守雪橇階段'); return
         end
@@ -2592,421 +2598,363 @@ do
     end
 
     --[[
-        檢查閃避是否應讓出移動控制，完全保留其他自動化的目標與冷卻。
-        @param Root 目前存活角色的根部。
-        @return true 表示應暫停閃避。
-    ]]
-    local function _YieldDodge(Root)
-        return not _CanMove(Root) or _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy()
-            or _SantaFollow.IsBusy() or _PresentCollector.IsBusy()
-    end
-
-    local MIN_GAP = 40
-    local MAX_GAP = 500
-    local FALL_MARGIN = 30
-    local MAX_CHARACTER_PARTS = 128
-    local _Hover
-    local _HoverError
-
-    --[[
-        寫入單一屬性，供還原時隔離失效或已移除的物件。
+        寫入單一原生屬性，讓清理時可隔離已失效的物件。
         @param Object 要寫入的物件。
         @param Key 原生屬性名稱。
         @param Value 原生屬性值。
     ]]
-    local function _WriteHover(Object,Key,Value) Object[Key] = Value end
+    local function _WriteHold(Object, Key, Value) Object[Key] = Value end
 
     --[[
-        從怪物根部往上量取完整設定高度，超過射程或接近墜落界線時放棄此目標。
-        @param Root 本機存活角色根部。
-        @param Model 候選怪物。
-        @param Folder 目前 Infected 資料夾；尚未載入時為 nil。
-        @return 上方懸浮座標，不符合條件時為 nil。
-        @return 怪物根部，不符合條件時為 nil。
+        檢查角色是否仍在本功能最近下達的位置附近，避免覆蓋外部傳送。
+        @param Hold 本次固定位置狀態。
+        @param Root 目前角色根部。
+        @return true 表示仍持有此位置；false 表示應交還移動控制。
     ]]
-    local function _HoverGoal(Root,Model,Folder)
-        if not Folder or not Model or Model.Parent ~= Folder or not valid(Model) then return nil end
-        local Part = Model:FindFirstChild('HumanoidRootPart')
-        local Aim = (S.Head and Model:FindFirstChild('Head')) or Part
-        if not Part or not Part:IsA('BasePart') or not Aim or not Aim:IsA('BasePart') then return nil end
-        local Range = tonumber(S.Distance) or 1500
-        if Range ~= Range or Range < MIN_GAP+8 or (Aim.Position-Root.Position).Magnitude > Range then return nil end
-        local FallY = workspace.FallenPartsDestroyHeight
-        if type(FallY) ~= 'number' or FallY ~= FallY then return nil end
-        local Position = Part.Position+Vector3.new(0,S.DodgeDistance,0)
-        if Position.Y < FallY+FALL_MARGIN or (Aim.Position-Position).Magnitude > Range-8 then return nil end
-        return Position,Part
+    local function _OwnHoldPosition(Hold, Root)
+        return (Root.Position-Hold.LastPosition).Magnitude <= 12
+            or (Root.Position-Hold.PreviousPosition).Magnitude <= 12
     end
 
     --[[
-        優先沿用目前怪物或瞄準快取，再選取射程內最近的有效怪物。
-        @param Root 本機存活角色根部。
-        @param Folder 目前 Infected 資料夾；尚未載入時為 nil。
-        @return 有效的目標模型，找不到時為 nil。
-        @return 懸浮座標，找不到時為 nil。
-        @return 怪物根部，找不到時為 nil。
+        釋放兩段傳送與固定位置；只還原本功能持有的物理與碰撞狀態。
+        @param bRestore true 表示仍持有位置時返回重生基準；false 表示保留外部傳送或階段交接的位置。
     ]]
-    local function _ChooseHoverTarget(Root,Folder)
-        if not Folder then return nil end
-        local Current = _Hover and _Hover.Target
-        local Position,Part = _HoverGoal(Root,Current,Folder)
-        if Position then return Current,Position,Part end
-        local Cached = targetCache and targetCache.part
-        if Cached and Cached.Parent then
-            Position,Part = _HoverGoal(Root,Cached.Parent,Folder)
-            if Position then return Cached.Parent,Position,Part end
+    local function _ReleaseHold(bRestore)
+        local Hold = _Hold
+        _Hold = nil
+        if not Hold then return end
+        if Hold.Physics then Hold.Physics:Disconnect(); Hold.Physics = nil end
+        if Hold.Added then Hold.Added:Disconnect(); Hold.Added = nil end
+        if Hold.Align then pcall(_WriteHold, Hold.Align, 'Enabled', false); pcall(destroyOwned, Hold.Align) end
+        if Hold.Attachment then pcall(destroyOwned, Hold.Attachment) end
+        local Root = _GetLiveRoot()
+        if bRestore and Root == Hold.Root and Hold.Map == workspace:FindFirstChild('Map')
+            and _CanMove(Root) and _OwnHoldPosition(Hold, Root) then
+            pcall(_WriteHold, Root, 'CFrame', Hold.Origin)
+            pcall(_WriteHold, Root, 'AssemblyLinearVelocity', Vector3.zero)
+            pcall(_WriteHold, Root, 'AssemblyAngularVelocity', Vector3.zero)
         end
-        local Best,Destination,BestPart,Nearest = nil,nil,nil,math.huge
-        for _, Model in ipairs(Folder:GetChildren()) do
-            Position,Part = _HoverGoal(Root,Model,Folder)
-            if Position then
-                local Distance = (Part.Position-Root.Position).Magnitude
-                if Distance < Nearest then Best,Destination,BestPart,Nearest = Model,Position,Part,Distance end
-            end
+        for Part, Record in pairs(Hold.Parts) do
+            if Part.CanCollide == false then pcall(_WriteHold, Part, 'CanCollide', Record.Before) end
         end
-        return Best,Destination,BestPart
+        if Hold.Humanoid.EvaluateStateMachine == false then
+            pcall(_WriteHold, Hold.Humanoid, 'EvaluateStateMachine', Hold.bEvaluateStateMachine)
+        end
+        table.clear(Hold.Parts)
     end
+    _FinalAreaTeleport.Release = _ReleaseHold
+    _ReleaseFinalAreaHold = _ReleaseHold
 
     --[[
-        只記錄角色部件的碰撞；不變更 Anchored、CanQuery 或地圖碰撞。
-        @param Hover 本次懸浮狀態。
-        @param Part 新增或目前既有的角色後代。
+        暫停角色部件碰撞並記錄原值；不變更地圖、怪物或 Anchored。
+        @param Hold 本次固定位置狀態。
+        @param Part 目前或稍後加入角色的後代。
     ]]
-    local function _TrackCollision(Hover,Part)
-        if _Hover ~= Hover or not Part:IsA('BasePart') or not Part:IsDescendantOf(Hover.Root.Parent) then return end
-        if not Hover.Parts[Part] then
-            assert(Hover.PartCount < MAX_CHARACTER_PARTS,'角色部件過多，無法安全還原碰撞')
-            Hover.Parts[Part] = {Before=Part.CanCollide}
-            Hover.PartCount = Hover.PartCount+1
+    local function _TrackCollision(Hold, Part)
+        if _Hold ~= Hold or not Part:IsA('BasePart') or not Part:IsDescendantOf(Hold.Root.Parent) then return end
+        if not Hold.Parts[Part] then
+            assert(Hold.PartCount < MAX_CHARACTER_PARTS, '角色部件過多，無法安全還原碰撞')
+            Hold.Parts[Part] = {Before=Part.CanCollide}
+            Hold.PartCount = Hold.PartCount+1
         end
         Part.CanCollide = false
     end
 
     --[[
-        優先回到進入懸浮前的地面，原位置卸載時改用目標附近已確認的地面。
-        @param Hover 本次懸浮狀態。
-        @return 可恢復的位置，沒有已確認地面時為 nil。
+        以重生時的水平朝向計算前進點，再以世界垂直方向計算最終位置。
+        @param Spawn 已記錄的重生落點與朝向。
+        @return 第一段水平傳送的 CFrame，保留重生朝向。
+        @return 第二段垂直傳送的 CFrame，不累加目前角色位置。
     ]]
-    local function _ReturnFromHover(Hover)
-        if Hover.bFinalArea then return Hover.Origin end
-        local Points = {Hover.Origin.Position}
-        if Hover.Probe then
-            Points[#Points+1] = Hover.Probe+Vector3.new(8,0,0)
-            Points[#Points+1] = Hover.Probe
-        end
-        for _, Point in ipairs(Points) do
-            local Hit = workspace:Raycast(Point+Vector3.new(0,4,0),Vector3.new(0,-24,0),Hover.RayParams)
-            if Hit and Hit.Normal.Y >= 0.7 and Hit.Material ~= Enum.Material.Water then
-                return CFrame.new(Point.X,Hit.Position.Y+Hover.StandHeight,Point.Z)*Hover.Root.CFrame.Rotation
-            end
-        end
-        return nil
+    local function _Destinations(Spawn)
+        local Look = Spawn.Frame.LookVector
+        local Forward = Vector3.new(Look.X, 0, Look.Z)
+        assert(Forward.Magnitude > 0.001, '無法取得重生時的水平朝向')
+        local Ahead = Spawn.Frame+Forward.Unit*S.FinalAreaForwardDistance
+        return Ahead, Ahead+Vector3.new(0, S.FinalAreaUpDistance, 0)
     end
 
     --[[
-        只接受最近兩次下達的懸浮目標，其他功能傳送後讓出位置控制。
-        @param Hover 本次懸浮狀態。
-        @param Root 要判斷位置所有權的角色根部。
-        @return true 表示角色仍位於本功能持有的位置附近。
+        驗證目前仍可持有相同角色，避免重生、登乘或區域交接時寫入舊位置。
+        @param Hold 本次固定位置狀態。
+        @return true 表示狀態仍有效；false 表示必須釋放。
     ]]
-    local function _OwnHoverPosition(Hover,Root)
-        return (Root.Position-Hover.LastPosition).Magnitude <= 12
-            or (Hover.PreviousPosition and (Root.Position-Hover.PreviousPosition).Magnitude <= 12) or false
-    end
-
-    --[[
-        先釋放約束並返回地面，再還原碰撞與 Humanoid 物理；不覆蓋其他功能的新位置或狀態。
-        @param bRestore true 表示仍在本次懸浮位置時返回地面；false 用於即將發生的區域傳送。
-    ]]
-    local function _ReleaseHover(bRestore)
-        local Hover = _Hover
-        _Hover = nil
-        if not Hover then return end
-        if Hover.Physics then Hover.Physics:Disconnect(); Hover.Physics = nil end
-        if Hover.Added then Hover.Added:Disconnect(); Hover.Added = nil end
-        if Hover.Align then pcall(_WriteHover,Hover.Align,'Enabled',false); pcall(destroyOwned,Hover.Align) end
-        if Hover.Attachment then pcall(destroyOwned,Hover.Attachment) end
+    local function _CanHold(Hold)
         local Root = _GetLiveRoot()
-        local Human = Root and Root.Parent:FindFirstChildOfClass('Humanoid')
-        local Deck = Root and Root.Parent:GetAttribute('SleighDeck')
-        if bRestore and Root == Hover.Root and Human and Hover.Map == workspace:FindFirstChild('Map')
-            and not Human.Sit and not Human.SeatPart and not (type(Deck) == 'number' and Deck > 0)
-            and _OwnHoverPosition(Hover,Root) then
-            local bFound,Frame = pcall(_ReturnFromHover,Hover)
-            if bFound and Frame then
-                pcall(_WriteHover,Root,'CFrame',Frame)
-                pcall(_WriteHover,Root,'AssemblyLinearVelocity',Vector3.zero)
-                pcall(_WriteHover,Root,'AssemblyAngularVelocity',Vector3.zero)
-            end
-        end
-        for Part,Record in pairs(Hover.Parts) do
-            if Part.CanCollide == false then pcall(_WriteHover,Part,'CanCollide',Record.Before) end
-        end
-        if Hover.Humanoid.EvaluateStateMachine == false then
-            pcall(_WriteHover,Hover.Humanoid,'EvaluateStateMachine',Hover.bEvaluateStateMachine)
-        end
-        table.clear(Hover.Parts)
-        _DodgeNextAt = os.clock()+0.5
+        return _Hold == Hold and _IsFinalAreaHoldRequested() and Root == Hold.Root
+            and Hold.Map == workspace:FindFirstChild('Map') and _CanMove(Root)
+            and Root.Parent:FindFirstChildOfClass('Humanoid') == Hold.Humanoid
+            and not _RegionTravel.IsTransitioning() and not _RegionTravel.IsBusy()
     end
-    _AutoDodge.Release = _ReleaseHover
-    _ReleaseDodge = _ReleaseHover
 
     --[[
-        物理模擬前追蹤目標與角色碰撞；目標死亡或移除時直接改選，不解除懸浮。
-        最後防守只維持已記錄落點上方 500 studs，不追蹤怪物或累加高度。
-        暫無有效目標時保持最後的空中位置，每 0.2 秒重試選取；Humanoid 物理被接管時仍停止並還原。
-        切換目標及高度變更以一次定位套用，避免中途座標被位置所有權檢查誤判為外部傳送。
-        @param Hover 正在執行的懸浮狀態。
+        第一段已完成後才執行第二段；之後只維持同一個固定位置。
+        外部已移走角色時釋放且不自動重試，避免與其他功能互相拉扯。
+        @param Hold 本次固定位置狀態。
         使用範例：
         ```lua
-        -- 前提：Hover 為一般區域的懸浮狀態，角色與怪物目標仍有效。
-        S.DodgeDistance = 120
-        _HoverPhysics(Hover) -- 沿用同一位置約束，定位至怪物上方 120 studs。
+        -- 前提：_StartHold 已直接完成水平傳送，Hold.Phase 為 1。
+        _HoldPhysics(Hold) -- 下一次 PreSimulation 才垂直上移，Phase 改為 2。
         ```
     ]]
-    local function _HoverPhysics(Hover)
-        if _Hover ~= Hover then return end
-        local Root = _GetLiveRoot()
-        if _bStopped or not alive or not S.bAutoDodge or Root ~= Hover.Root
-            or Hover.Map ~= workspace:FindFirstChild('Map') then _ReleaseHover(false); return end
-        if _IsFinalAreaHoldRequested() ~= Hover.bFinalArea then _ReleaseHover(false); return end
-        if _YieldDodge(Root) or Hover.Step ~= workspace:GetAttribute('Step') then _ReleaseHover(not Hover.bFinalArea); return end
-        if Hover.Error then error(Hover.Error) end
-        if Root.Parent:FindFirstChildOfClass('Humanoid') ~= Hover.Humanoid then _ReleaseHover(false); return end
-        assert(Hover.Humanoid.EvaluateStateMachine == false,'Humanoid 物理控制已變更，已停止懸浮')
-        if not _OwnHoverPosition(Hover,Root) then _ReleaseHover(false); return end
-        if not Hover.Align.Parent or not Hover.Attachment.Parent then _ReleaseHover(true); return end
-        local Folder = infectedFolder()
-        if Folder ~= Hover.Folder then
-            Hover.RayParams.FilterDescendantsInstances = if Folder then {Root.Parent,Folder} else {Root.Parent}
-            Hover.Folder = Folder
-        end
-        local Position,Part
-        local Height = if Hover.bFinalArea then FINAL_AREA_HEIGHT else S.DodgeDistance
-        if Hover.bFinalArea then
-            Position = Hover.Origin.Position+Vector3.new(0,FINAL_AREA_HEIGHT,0)
-        else
-            Position,Part = _HoverGoal(Root,Hover.Target,Folder)
-        end
-        local bTargetChanged = false
-        if not Position then
-            local Now = os.clock()
-            if Hover.Target ~= nil or Now >= Hover.NextTargetAt then
-                Hover.Target,Position,Part = _ChooseHoverTarget(Root,Folder)
-                Hover.NextTargetAt = Now+UPDATE_SECONDS
-                bTargetChanged = Hover.Target ~= nil
-            end
-            Position = Position or Hover.Probe+Vector3.new(0,S.DodgeDistance,0)
-        end
-        for Body,Record in pairs(Hover.Parts) do
-            if not Body:IsDescendantOf(Root.Parent) then
-                if Body.CanCollide == false then pcall(_WriteHover,Body,'CanCollide',Record.Before) end
-                Hover.Parts[Body] = nil
-                Hover.PartCount = Hover.PartCount-1
-            elseif Body.CanCollide then
+    local function _HoldPhysics(Hold)
+        if _Hold ~= Hold then return end
+        if not _CanHold(Hold) or not _OwnHoldPosition(Hold, Hold.Root) then _ReleaseHold(false); return end
+        if Hold.Error then error(Hold.Error) end
+        assert(Hold.Humanoid.EvaluateStateMachine == false, 'Humanoid 物理控制已變更，已停止固定位置')
+        assert(Hold.Align.Parent and Hold.Attachment.Parent, '固定位置約束已移除')
+        for Part, Record in pairs(Hold.Parts) do
+            if not Part:IsDescendantOf(Hold.Root.Parent) then
+                if Part.CanCollide == false then pcall(_WriteHold, Part, 'CanCollide', Record.Before) end
+                Hold.Parts[Part] = nil
+                Hold.PartCount = Hold.PartCount-1
+            elseif Part.CanCollide then
                 Record.Before = true
-                Body.CanCollide = false
+                Part.CanCollide = false
             end
-            if _Hover ~= Hover then return end
+            if _Hold ~= Hold then return end
         end
-        Hover.PreviousPosition,Hover.LastPosition = Hover.LastPosition,Position
-        if Part then Hover.Probe = Part.Position end
-        Hover.Align.Position = Position
-        if bTargetChanged or Hover.Height ~= Height then
-            Root.CFrame = CFrame.new(Position)*Root.CFrame.Rotation
-            if _Hover ~= Hover then return end
-            Hover.PreviousPosition,Hover.Height = Position,Height
-            Root.AssemblyLinearVelocity,Root.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+        if Hold.Phase == 1 then
+            Hold.PreviousPosition, Hold.LastPosition = Hold.LastPosition, Hold.Destination.Position
+            Hold.Align.Position = Hold.Destination.Position
+            Hold.Root.CFrame = Hold.Destination
+            if _Hold ~= Hold then return end
+            Hold.Root.AssemblyLinearVelocity, Hold.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+            Hold.Phase = 2
+            Hold.PreviousPosition = Hold.LastPosition
         end
     end
 
     --[[
-        暫停 Humanoid 物理後直接定位並建立懸浮約束；最後防守使用已記錄落點，不沿途搜尋可走路線。
-        @param Root 本機角色根部。
-        @param Model 要跟隨的怪物。
-        @param Position 怪物根部往上指定高度的有效座標。
-        @param Part 怪物根部。
-        @param Folder 目前 Infected 容器。
-        @param Spawn 最後區域的已記錄落點；nil 表示一般怪物上方懸浮。
-        @return true 表示已開始懸浮；false 表示初始化已取消或沒有可返回的地面。
+        建立可清理的固定位置資源並直接完成第一段水平傳送；上移留待下一次模擬前執行。
+        @param Spawn 已確認穩定且屬於目前角色與地圖的重生落點。
+        @return true 表示第一段已完成；false 表示初始化期間角色或活動狀態已改變。
         使用範例：
         ```lua
-        S.bAutoDodge = true
-        _AutoDodge.Apply()
-        _AutoDodge.Update(0.2) -- 尋找射程內目標，並保留活動移動的優先權。
+        -- 前提：Spawn 為目前最後防守區的穩定重生落點，距離已經套用。
+        if _StartHold(Spawn) then
+            -- 此時只完成往前傳送；下一次 PreSimulation 才往上傳送。
+        end
         ```
     ]]
-    local function _StartHover(Root,Model,Position,Part,Folder,Spawn)
-        assert(Run.PreSimulation and type(Run.PreSimulation.Connect) == 'function','目前無法使用 PreSimulation 懸浮更新')
-        local StartPosition = Root.Position
-        local bFinalArea = Spawn ~= nil
-        local Params = RaycastParams.new()
-        Params.FilterType,Params.RespectCanCollide = Enum.RaycastFilterType.Exclude,true
-        Params.FilterDescendantsInstances = if Folder then {Root.Parent,Folder} else {Root.Parent}
-        local Height = 0
-        if not bFinalArea then
-            local Ground = workspace:Raycast(Root.Position+Vector3.new(0,2,0),Vector3.new(0,-12,0),Params)
-            if not Ground or Ground.Normal.Y < 0.7 or Ground.Material == Enum.Material.Water then return false end
-            Height = Root.Position.Y-Ground.Position.Y
-            if Height < 1 or Height > 8 then return false end
-        end
+    local function _StartHold(Spawn)
+        assert(Run.PreSimulation and type(Run.PreSimulation.Connect) == 'function', '目前無法使用 PreSimulation 固定位置')
+        local Root = Spawn.Root
         local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
-        assert(Human and type(Human.EvaluateStateMachine) == 'boolean','目前無法接管 Humanoid 地面物理控制')
-        local Hover = {Root=Root,Target=Model,Folder=Folder,NextTargetAt=0,
-            Map=workspace:FindFirstChild('Map'),Step=workspace:GetAttribute('Step'),
-            Origin=if Spawn then Spawn.Frame else Root.CFrame,LastPosition=Root.Position,PreviousPosition=Root.Position,
-            Probe=if Part then Part.Position else Spawn.Frame.Position,bFinalArea=bFinalArea,
-            StandHeight=Height,Height=if bFinalArea then FINAL_AREA_HEIGHT else S.DodgeDistance,RayParams=Params,Parts={},PartCount=0,
-            Humanoid=Human,bEvaluateStateMachine=Human.EvaluateStateMachine}
-        _Hover = Hover
-        -- 只關閉 CanCollide 不會停用 Humanoid 的地面支撐力與碰撞重設。
+        assert(Human and type(Human.EvaluateStateMachine) == 'boolean', '目前無法接管 Humanoid 地面物理控制')
+        local Ahead, Destination = _Destinations(Spawn)
+        local Hold = {Root=Root, Map=Spawn.Map, Origin=Spawn.Frame, Destination=Destination, Phase=0,
+            LastPosition=Root.Position, PreviousPosition=Root.Position, Parts={}, PartCount=0,
+            Humanoid=Human, bEvaluateStateMachine=Human.EvaluateStateMachine}
+        _Hold = Hold
         Human.EvaluateStateMachine = false
-        assert(Human.EvaluateStateMachine == false,'無法暫停 Humanoid 地面物理控制')
-        Hover.Attachment = newOwned('Attachment',Root)
-        if _Hover ~= Hover then destroyOwned(Hover.Attachment); return false end
-        Hover.Attachment.Name = 'TwrDodgeAttachment'
-        Hover.Align = newOwned('AlignPosition',Root)
-        if _Hover ~= Hover then destroyOwned(Hover.Align); return false end
-        Hover.Align.Name = 'TwrDodgeHover'
-        Hover.Align.Enabled = false
-        Hover.Align.Mode = Enum.PositionAlignmentMode.OneAttachment
-        Hover.Align.Attachment0 = Hover.Attachment
-        Hover.Align.ApplyAtCenterOfMass = true
-        Hover.Align.ReactionForceEnabled = false
-        Hover.Align.RigidityEnabled = true
-        Hover.Align.Position = Position
-        for _, Body in ipairs(Root.Parent:GetDescendants()) do
-            _TrackCollision(Hover,Body)
-            if _Hover ~= Hover then return false end
+        assert(Human.EvaluateStateMachine == false, '無法暫停 Humanoid 地面物理控制')
+        Hold.Attachment = newOwned('Attachment', Root)
+        if _Hold ~= Hold then destroyOwned(Hold.Attachment); return false end
+        Hold.Attachment.Name = 'TwrFinalAreaAttachment'
+        Hold.Align = newOwned('AlignPosition', Root)
+        if _Hold ~= Hold then destroyOwned(Hold.Align); return false end
+        Hold.Align.Name = 'TwrFinalAreaHold'
+        Hold.Align.Enabled = false
+        Hold.Align.Mode = Enum.PositionAlignmentMode.OneAttachment
+        Hold.Align.Attachment0 = Hold.Attachment
+        Hold.Align.ApplyAtCenterOfMass = true
+        Hold.Align.ReactionForceEnabled = false
+        Hold.Align.RigidityEnabled = true
+        Hold.Align.Position = Ahead.Position
+        for _, Part in ipairs(Root.Parent:GetDescendants()) do
+            _TrackCollision(Hold, Part)
+            if _Hold ~= Hold then return false end
         end
         --[[
-            裝備或角色部件稍後出現時納入同一份可還原碰撞記錄。
-            @param Body 新增的角色後代。
+            將稍後加入的裝備納入可還原的角色碰撞記錄。
+            @param Part 新加入的角色後代。
         ]]
-        Hover.Added = Root.Parent.DescendantAdded:Connect(function(Body)
-            if _Hover ~= Hover then return end
-            local bSuccess,Message = pcall(_TrackCollision,Hover,Body)
-            if not bSuccess then Hover.Error = tostring(Message) end
+        Hold.Added = Root.Parent.DescendantAdded:Connect(function(Part)
+            if _Hold ~= Hold then return end
+            local bSuccess, Message = pcall(_TrackCollision, Hold, Part)
+            if not bSuccess then Hold.Error = tostring(Message) end
         end)
-        --[[ 每次模擬前跟隨目標，錯誤時先清理，交由低頻狀態更新停用本功能。 ]]
-        Hover.Physics = Run.PreSimulation:Connect(function()
-            local bSuccess,Message = pcall(_HoverPhysics,Hover)
-            if not bSuccess then _HoverError = tostring(Message); _ReleaseHover(true) end
+        --[[ 模擬前依序上移與維持固定位置；錯誤時立即釋放資源。 ]]
+        Hold.Physics = Run.PreSimulation:Connect(function()
+            local bSuccess, Message = pcall(_HoldPhysics, Hold)
+            if not bSuccess then _HoldError = tostring(Message); _ReleaseHold(true) end
         end)
-        local CurrentPosition = if bFinalArea then
-            (if _IsFinalAreaHoldRequested() and Spawn == _FinalSpawn then Spawn.Frame.Position+Vector3.new(0,FINAL_AREA_HEIGHT,0) else nil)
-            else _HoverGoal(Root,Model,infectedFolder())
-        if _Hover ~= Hover or not alive or not S.bAutoDodge or not CurrentPosition or Root ~= _GetLiveRoot()
-            or Hover.Map ~= workspace:FindFirstChild('Map') or Hover.Step ~= workspace:GetAttribute('Step')
-            or (Root.Position-StartPosition).Magnitude > 6 or _YieldDodge(Root) then
-            _ReleaseHover(true)
+        if not _CanHold(Hold) or not _OwnHoldPosition(Hold, Root) or Spawn ~= _FinalSpawn then
+            _ReleaseHold(false)
             return false
         end
-        Position = CurrentPosition
-        Hover.Align.Position = Position
-        if _Hover ~= Hover or not alive or not S.bAutoDodge then return false end
-        Hover.LastPosition = Position
-        Root.CFrame = CFrame.new(Position)*Root.CFrame.Rotation
-        if _Hover ~= Hover or not alive or not S.bAutoDodge then return false end
-        Hover.PreviousPosition = Position
-        Root.AssemblyLinearVelocity,Root.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
-        Hover.Align.Enabled = true
+        Hold.PreviousPosition, Hold.LastPosition = Root.Position, Ahead.Position
+        Root.CFrame = Ahead
+        if _Hold ~= Hold then return false end
+        Root.AssemblyLinearVelocity, Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+        Hold.Align.Enabled = true
+        Hold.Phase, Spawn.bStarted = 1, true
         return true
     end
 
     --[[
-        沿用 TWR_DodgeDistance 旗標，數值改為怪物上方高度；舊值低於 40 提高至 40，上限 500 studs。
-        已保存的合法高度優先於預設值，重新套用開關時先釋放舊懸浮。
-        最後防守固定使用 500 studs，重新套用時保留同一個進入／重生基準。
+        正規化 UI 或設定檔中的距離；拒絕非有限數值，合法值限制在 0–1000 studs。
+        @param Value UI 或設定檔提供的值。
+        @param DefaultValue 欄位預設距離。
+        @return 可安全使用的整數距離。
     ]]
-    function _AutoDodge.Apply()
-        if _bStopped then S.bAutoDodge = false end
-        _ReleaseHover(true)
-        if not _IsFinalAreaHoldRequested() then _FinalSpawn = nil end
-        local Distance = tonumber(S.DodgeDistance) or MIN_GAP
-        if Distance ~= Distance then Distance = MIN_GAP end
-        S.DodgeDistance = math.clamp(Distance,MIN_GAP,MAX_GAP)
-        _DodgeElapsed,_DodgeNextAt,_HoverError = 0,0,nil
-        _SetStatus(_AutoDodge,'自動閃避狀態',if _IsFinalAreaHoldRequested() then '等待記錄最後防守區進入／重生落點'
-            elseif S.bAutoDodge then '等待射程內怪物，準備在目標上方懸浮' else '已關閉')
+    local function _Distance(Value, DefaultValue)
+        local Distance = tonumber(Value)
+        if not Distance or Distance ~= Distance or math.abs(Distance) == math.huge then return DefaultValue end
+        return math.clamp(math.floor(Distance), 0, MAX_DISTANCE)
     end
 
     --[[
-        固定頻率處理初次選取與狀態；懸浮期間由物理回呼接續目標，不重建約束。
-        @param Now 單調時間，供解除後的短暫交接冷卻使用。
+        只讀取快照已確認的 Elf King 戰鬥階段，不依賴猜測的重生點物件。
+        @return true 表示目前為 KILL THE ELF KING 階段。
     ]]
-    local function _Dodge(Now)
-        if _HoverError then local Message = _HoverError; _HoverError = nil; error(Message) end
-        local Root = _GetLiveRoot()
-        local Map = workspace:FindFirstChild('Map')
-        if not Root or not Map then
-            _ReleaseHover(false)
-            _FinalSpawn = nil
-            _SetStatus(_AutoDodge,'自動閃避狀態','等待進入回合並存活'); return
+    local function _IsElfKingPhase()
+        return workspace:GetAttribute('Mode') == 'SaveChristmas' and workspace:GetAttribute('Step') == 5
+    end
+
+    --[[
+        同步 Elf King 的獨立開關與右移距離；同一角色重新調整時沿用原重生基準。
+        關閉只取消後續自動傳送，不改變角色目前位置。
+    ]]
+    function _ElfKingTeleport.Apply()
+        if _bStopped then S.bElfKingTeleport = false end
+        S.ElfKingRightDistance = _Distance(S.ElfKingRightDistance, 100)
+        if not _IsElfKingPhase() or (_ElfSpawn and (_ElfSpawn.Root ~= _GetLiveRoot()
+            or _ElfSpawn.Map ~= workspace:FindFirstChild('Map'))) then
+            _ElfSpawn = nil
+        elseif S.bElfKingTeleport and _ElfSpawn then
+            _ElfSpawn.bMoved = false
         end
-        if _IsFinalAreaHoldRequested() then
-            if not _CanMove(Root) or _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy() then
-                _ReleaseHover(false)
-                _SetStatus(_AutoDodge,'自動閃避狀態','等待最後區域轉場完成與角色可移動')
+        _ElfElapsed = 0
+        _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', if S.bElfKingTeleport then '等待 Elf King 階段進入／重生' else '已關閉')
+    end
+
+    --[[
+        等待重生落點穩定後，依當時的水平右方直接傳送一次；不接管角色物理。
+        @param Now 單調時間，供落點與朝向穩定等待使用。
+        使用範例：
+        ```lua
+        S.bElfKingTeleport = true
+        S.ElfKingRightDistance = 100
+        _ElfKingTeleport.Apply()
+        -- 在 Step 5 等待重生落點穩定後，獨立更新會直接往右傳送 100 studs。
+        ```
+    ]]
+    local function _TeleportElfKing(Now)
+        if not _IsElfKingPhase() then
+            _ElfSpawn = nil
+            _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', '等待 KILL THE ELF KING 階段')
+            return
+        end
+        local Root, Map = _GetLiveRoot(), workspace:FindFirstChild('Map')
+        if not Root or not Map then
+            _ElfSpawn = nil
+            _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', '等待進入回合並存活')
+            return
+        end
+        if _ElfSpawn and _ElfSpawn.bMoved then
+            _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', string.format('已從重生點往右傳送 %d studs，等待下次重生', S.ElfKingRightDistance))
+            return
+        end
+        -- 等待期間保留拾取的還原順序，避免把禮物位置記錄為重生點。
+        _PresentCollector.Pause(0.5)
+        if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or not _IsElfKingPhase() then return end
+        if not _CanMove(Root) or _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy() then
+            _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', '等待轉場、出場演出與角色狀態穩定')
+            return
+        end
+        if not _ElfSpawn then
+            _ElfSpawn = {Root=Root, Map=Map, Frame=Root.CFrame, ReadyAt=Now+SPAWN_SETTLE_SECONDS, bCaptured=false, bMoved=false}
+        end
+        local Spawn = _ElfSpawn
+        if not Spawn.bCaptured then
+            local Frame = Root.CFrame
+            if (Root.Position-Spawn.Frame.Position).Magnitude > 1
+                or (Frame.RightVector-Spawn.Frame.RightVector).Magnitude > 0.01 then
+                Spawn.Frame, Spawn.ReadyAt = Frame, Now+SPAWN_SETTLE_SECONDS
+            end
+            if Now < Spawn.ReadyAt then
+                _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', '正在記錄 Elf King 區域的重生位置與朝向')
                 return
             end
-            if _Hover and not _Hover.bFinalArea then _ReleaseHover(false) end
-            if not _FinalSpawn or _FinalSpawn.Root ~= Root or _FinalSpawn.Map ~= Map then
-                _PresentCollector.Apply()
-                if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') then return end
-                _FinalSpawn = {Root=Root,Map=Map,Frame=Root.CFrame,ReadyAt=Now+SPAWN_SETTLE_SECONDS,bCaptured=false}
-            end
-            if not _FinalSpawn.bCaptured then
-                if (Root.Position-_FinalSpawn.Frame.Position).Magnitude > 1 then
-                    _FinalSpawn.Frame,_FinalSpawn.ReadyAt = Root.CFrame,Now+SPAWN_SETTLE_SECONDS
-                end
-                if Now < _FinalSpawn.ReadyAt then
-                    _SetStatus(_AutoDodge,'自動閃避狀態','正在記錄最後防守區進入／重生落點')
-                    return
-                end
-                _FinalSpawn.bCaptured = true
-            end
-            if not _Hover then
-                if not _StartHover(Root,nil,_FinalSpawn.Frame.Position+Vector3.new(0,FINAL_AREA_HEIGHT,0),nil,infectedFolder(),_FinalSpawn) then
-                    _SetStatus(_AutoDodge,'自動閃避狀態','等待最後防守區角色狀態穩定')
-                    return
-                end
-            end
-            _SetStatus(_AutoDodge,'自動閃避狀態','最後防守：固定懸浮在重生點上方 500 studs')
-            return
+            Spawn.bCaptured = true
         end
-        if _Hover and _Hover.bFinalArea then _ReleaseHover(false) end
-        _FinalSpawn = nil
-        if _YieldDodge(Root) then
-            _ReleaseHover(true)
-            _SetStatus(_AutoDodge,'自動閃避狀態','暫停懸浮，讓出活動移動控制'); return
-        end
-        if _Hover then
-            if not _Hover.Target then
-                _SetStatus(_AutoDodge,'自動閃避狀態','暫無有效怪物，保持空中懸浮，等待下一隻')
-            elseif (Root.Position-_Hover.LastPosition).Magnitude > 2 then
-                _SetStatus(_AutoDodge,'自動閃避狀態','正在定位至設定高度，等待位置穩定')
-            else
-                _SetStatus(_AutoDodge,'自動閃避狀態',string.format('已在目標上方 %d studs 懸浮，持續跟隨',S.DodgeDistance))
-            end
-            return
-        end
-        if Now < _DodgeNextAt then return end
-        local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
-        if Human.Jump or Human.FloorMaterial == Enum.Material.Air then return end
-        local Folder = infectedFolder()
-        if not Folder then _SetStatus(_AutoDodge,'自動閃避狀態','等待怪物載入'); return end
-        local Model,Position,Part = _ChooseHoverTarget(Root,Folder)
-        if not Model then _SetStatus(_AutoDodge,'自動閃避狀態','等待可在瞄準射程內維持設定高度的怪物'); return end
-        if _StartHover(Root,Model,Position,Part,Folder) then
-            _SetStatus(_AutoDodge,'自動閃避狀態','正在移至目標上方，等待物理更新確認高度')
-        else
-            _SetStatus(_AutoDodge,'自動閃避狀態','等待可確認且能返回的地面位置')
-        end
+        local Right = Spawn.Frame.RightVector
+        Right = Vector3.new(Right.X, 0, Right.Z)
+        assert(Right.Magnitude > 0.001, '無法取得重生時的水平右方')
+        Root.CFrame = Spawn.Frame+Right.Unit*S.ElfKingRightDistance
+        Root.AssemblyLinearVelocity, Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+        Spawn.bMoved = true
+        _SetStatus(_ElfKingTeleport, 'Elf King 重生傳送狀態', string.format('已從重生點往右傳送 %d studs，等待下次重生', S.ElfKingRightDistance))
     end
 
     --[[
-        單一功能失敗時只停用該開關，不中斷區域傳送或另一個功能。
+        同步獨立開關與兩段距離；重設設定沿用原始重生基準，不從空中位置繼續偏移。
+        停用時釋放並在仍持有位置的情況下返回基準；舊閃避旗標不會啟用本功能。
+    ]]
+    function _FinalAreaTeleport.Apply()
+        if _bStopped then S.bFinalAreaTeleport = false end
+        _ReleaseHold(not S.bFinalAreaTeleport)
+        S.FinalAreaForwardDistance = _Distance(S.FinalAreaForwardDistance, 50)
+        S.FinalAreaUpDistance = _Distance(S.FinalAreaUpDistance, 75)
+        if not _IsFinalAreaHoldRequested() then
+            _FinalSpawn = nil
+        elseif _FinalSpawn then
+            _FinalSpawn.bStarted = false
+        end
+        _FinalElapsed, _HoldError = 0, nil
+        _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', if S.bFinalAreaTeleport then '等待最後區域進入／重生' else '已關閉')
+    end
+
+    --[[
+        記錄穩定重生落點、啟動依序傳送並顯示固定位置狀態。
+        @param Now 單調時間，供重生落點穩定等待使用。
+    ]]
+    local function _TeleportFinalArea(Now)
+        if _HoldError then local Message = _HoldError; _HoldError = nil; error(Message) end
+        local Root, Map = _GetLiveRoot(), workspace:FindFirstChild('Map')
+        if not _IsFinalAreaHoldRequested() or not Root or not Map then
+            _ReleaseHold(false)
+            _FinalSpawn = nil
+            _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', if Root and Map then '等待最後防守區域' else '等待進入回合並存活')
+            return
+        end
+        if not _CanMove(Root) or _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy() then
+            _ReleaseHold(false)
+            _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', '等待最後區域轉場完成與角色可移動')
+            return
+        end
+        if not _FinalSpawn or _FinalSpawn.Root ~= Root or _FinalSpawn.Map ~= Map then
+            _ReleaseHold(false)
+            _PresentCollector.Apply()
+            if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or not _IsFinalAreaHoldRequested() then return end
+            _FinalSpawn = {Root=Root, Map=Map, Frame=Root.CFrame, ReadyAt=Now+SPAWN_SETTLE_SECONDS, bCaptured=false, bStarted=false}
+        end
+        if not _FinalSpawn.bCaptured then
+            local Frame = Root.CFrame
+            if (Root.Position-_FinalSpawn.Frame.Position).Magnitude > 1
+                or (Frame.LookVector-_FinalSpawn.Frame.LookVector).Magnitude > 0.01 then
+                _FinalSpawn.Frame, _FinalSpawn.ReadyAt = Frame, Now+SPAWN_SETTLE_SECONDS
+            end
+            if Now < _FinalSpawn.ReadyAt then
+                _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', '正在記錄最後區域的重生位置與朝向')
+                return
+            end
+            _FinalSpawn.bCaptured = true
+        end
+        if not _Hold and not _FinalSpawn.bStarted then
+            if not _StartHold(_FinalSpawn) then return end
+        end
+        local Message = if not _Hold then '已讓出移動控制；等待下次重生或重新套用開關'
+            elseif _Hold.Phase == 1 then string.format('已往前 %d studs，接著往上傳送', S.FinalAreaForwardDistance)
+            else string.format('已依序往前 %d studs、往上 %d studs，保持固定位置', S.FinalAreaForwardDistance, S.FinalAreaUpDistance)
+        _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', Message)
+    end
+
+    --[[
+        單一功能失敗時只停用該開關，並顯示具體原因。
         @param Controller 發生錯誤的控制器。
         @param Key 對應設定旗標。
         @param Title 顯示的功能名稱。
@@ -3030,21 +2978,37 @@ do
         _SantaElapsed = _SantaElapsed+DeltaTime
         if _SantaElapsed < UPDATE_SECONDS then return end
         _SantaElapsed = 0
-        local bSuccess, Message = pcall(_FollowSanta,os.clock())
-        if not bSuccess then _Fail(_SantaFollow,'bAutoSanta','聖誕老人傳送',Message) end
+        local bSuccess, Message = pcall(_FollowSanta, os.clock())
+        if not bSuccess then _Fail(_SantaFollow, 'bAutoSanta', '聖誕老人傳送', Message) end
     end
 
     --[[
-        低頻選取目標，實際懸浮只在持有的 PreSimulation 連線內更新。
+        獨立推進 Elf King 重生傳送；關閉時僅清除已失效的舊階段記錄。
         @param DeltaTime 這次更新經過的秒數。
     ]]
-    function _AutoDodge.Update(DeltaTime)
-        if _bStopped or not alive or not S.bAutoDodge then return end
-        _DodgeElapsed = _DodgeElapsed+DeltaTime
-        if _DodgeElapsed < UPDATE_SECONDS then return end
-        _DodgeElapsed = 0
-        local bSuccess, Message = pcall(_Dodge,os.clock())
-        if not bSuccess then _Fail(_AutoDodge,'bAutoDodge','自動閃避',Message) end
+    function _ElfKingTeleport.Update(DeltaTime)
+        if _bStopped or not alive then return end
+        if _ElfSpawn and (not _IsElfKingPhase() or _ElfSpawn.Root ~= _GetLiveRoot()
+            or _ElfSpawn.Map ~= workspace:FindFirstChild('Map')) then _ElfSpawn = nil end
+        if not S.bElfKingTeleport then return end
+        _ElfElapsed = _ElfElapsed+DeltaTime
+        if _ElfElapsed < UPDATE_SECONDS then return end
+        _ElfElapsed = 0
+        local bSuccess, Message = pcall(_TeleportElfKing, os.clock())
+        if not bSuccess then _Fail(_ElfKingTeleport, 'bElfKingTeleport', 'Elf King 重生傳送', Message) end
+    end
+
+    --[[
+        低頻處理重生偵測與狀態；第二段傳送由 PreSimulation 依序執行。
+        @param DeltaTime 這次更新經過的秒數。
+    ]]
+    function _FinalAreaTeleport.Update(DeltaTime)
+        if _bStopped or not alive or not S.bFinalAreaTeleport then return end
+        _FinalElapsed = _FinalElapsed+DeltaTime
+        if _FinalElapsed < UPDATE_SECONDS then return end
+        _FinalElapsed = 0
+        local bSuccess, Message = pcall(_TeleportFinalArea, os.clock())
+        if not bSuccess then _Fail(_FinalAreaTeleport, 'bFinalAreaTeleport', '最後區域重生傳送', Message) end
     end
 
     --[[ 關閉跟隨並釋放 UI 與舊角色引用，不變更區域傳送開關。 ]]
@@ -3054,40 +3018,51 @@ do
         _SantaFollow.Paragraph, _SantaFollow._LastStatus = nil, nil
     end
 
-    --[[ 關閉懸浮並釋放約束與碰撞記錄，其他功能已移動角色時不覆蓋新位置。 ]]
-    function _AutoDodge.Stop()
-        S.bAutoDodge = false
-        _AutoDodge.Apply()
-        _AutoDodge.Paragraph, _AutoDodge._LastStatus = nil, nil
+    --[[ 關閉 Elf King 重生傳送並釋放舊角色與介面引用；不變更目前位置。 ]]
+    function _ElfKingTeleport.Stop()
+        S.bElfKingTeleport = false
+        _ElfKingTeleport.Apply()
+        _ElfSpawn = nil
+        _ElfKingTeleport.Paragraph, _ElfKingTeleport._LastStatus = nil, nil
+    end
+
+    --[[ 關閉最後區域重生傳送並還原持有的角色狀態；可重複呼叫。 ]]
+    function _FinalAreaTeleport.Stop()
+        S.bFinalAreaTeleport = false
+        _FinalAreaTeleport.Apply()
+        _FinalAreaTeleport.Paragraph, _FinalAreaTeleport._LastStatus = nil, nil
     end
 
     --[[
-        共用更新只處理這兩項功能；先處理活動定位，再執行優先權較低的閃避。
+        先處理最後區域固定位置，再處理可讓出優先權的聖誕老人跟隨。
         @param DeltaTime 這次 Heartbeat 經過的秒數。
     ]]
     local function _OnHeartbeat(DeltaTime)
         if _bStopped or not alive then return end
         if Window and Window.bDestroyed then _MovementAutomation.Stop(); return end
+        _ElfKingTeleport.Update(DeltaTime)
+        _FinalAreaTeleport.Update(DeltaTime)
         _SantaFollow.Update(DeltaTime)
-        _AutoDodge.Update(DeltaTime)
     end
 
-    --[[ 共用一條連線，重複初始化或 Toggle 切換不會增加事件監聽器。 ]]
+    --[[ 共用一條連線，重複初始化或開關切換不增加事件監聽器。 ]]
     function _MovementAutomation.Bind()
         if _bStopped or _HeartbeatConnection then return end
         _HeartbeatConnection = Run.Heartbeat:Connect(_OnHeartbeat)
-        table.insert(connections,_HeartbeatConnection)
+        table.insert(connections, _HeartbeatConnection)
     end
 
-    --[[ 卸載時終止更新並清除兩個控制器；可安全重複呼叫。 ]]
+    --[[ 卸載時終止更新並清除三個控制器；只解除仍由自己持有的交接回呼。 ]]
     function _MovementAutomation.Stop()
         _bStopped = true
         if _HeartbeatConnection then _HeartbeatConnection:Disconnect(); _HeartbeatConnection = nil end
         _SantaFollow.Stop()
-        _AutoDodge.Stop()
-        if _ReleaseDodge == _AutoDodge.Release then _ReleaseDodge = nil end
+        _ElfKingTeleport.Stop()
+        _FinalAreaTeleport.Stop()
+        if _ReleaseFinalAreaHold == _FinalAreaTeleport.Release then _ReleaseFinalAreaHold = nil end
     end
 end
+
 
 
 local function stop()
@@ -3346,18 +3321,6 @@ local setupOK, setupError=pcall(function()
     local items=extras:CreateSection({Name='物品與補給',Side='right'})
     toggle(items,'物品 ESP','Items','標示 workspace.Ignore.Items 裡的物品',updateItems)
     toggle(items,'無限能量飲料','Energy','持續設定本機角色 Drinked；效果依遊戲判定',updateEnergy)
-    local DodgeSection=extras:CreateSection({Name='自動閃避',Side='left'})
-    toggle(DodgeSection,'自動閃避怪物','bAutoDodge',
-        '一般區域換怪懸浮；最後防守固定在進入／重生落點上方 500 studs',_AutoDodge.Apply)
-    --[[
-        調整一般區域相對怪物根部的上方高度；最後防守固定 500 studs，不受此滑桿影響。
-        @param Value 怪物上方高度，範圍 40–500 studs；沿用原設定旗標。
-    ]]
-    DodgeSection:CreateSlider({Name='上方懸浮高度',Flag='TWR_DodgeDistance',Range={40,500},Increment=1,
-        CurrentValue=S.DodgeDistance,Suffix=' studs',Callback=function(Value)
-            S.DodgeDistance=Value
-        end})
-    _AutoDodge.Paragraph=DodgeSection:CreateParagraph({Title='自動閃避狀態',Content='已關閉'})
     local Activities=Window:CreateTab('聖誕活動','grid')
     local PresentsSection=Activities:CreateSection({Name='禮物拾取',Side='left'})
     toggle(PresentsSection,'自動拾取聖誕禮物','bAutoPresents',
@@ -3369,8 +3332,43 @@ local setupOK, setupError=pcall(function()
     _RegionTravel.Paragraph=travel:CreateParagraph({Title='自動區域傳送狀態',Content='已關閉'})
     local SantaSection=Activities:CreateSection({Name='聖誕老人',Side='left'})
     toggle(SantaSection,'自動傳送到聖誕老人旁邊','bAutoSanta',
-        '最後防守跟隨聖誕老人；啟用自動閃避時優先固定在重生點上方 500 studs',_SantaFollow.Apply)
+        '最後防守跟隨聖誕老人；啟用最後區域重生傳送時讓出移動控制',_SantaFollow.Apply)
     _SantaFollow.Paragraph=SantaSection:CreateParagraph({Title='聖誕老人傳送狀態',Content='已關閉'})
+    local ElfKingSection=Activities:CreateSection({Name='Elf King 重生傳送',Side='left'})
+    toggle(ElfKingSection,'Elf King 重生後往右傳送','bElfKingTeleport',
+        '僅 KILL THE ELF KING 階段；依重生朝向往右直接傳送一次',_ElfKingTeleport.Apply)
+    --[[
+        調整 Elf King 區域相對重生朝向的水平右移距離。
+        @param Value 往右距離，範圍 0–1000 studs。
+    ]]
+    ElfKingSection:CreateSlider({Name='往右傳送距離',Flag='TWR_ElfKingRightDistance',Range={0,1000},Increment=1,
+        CurrentValue=S.ElfKingRightDistance,Suffix=' studs',Callback=function(Value)
+            S.ElfKingRightDistance=Value
+            _ElfKingTeleport.Apply()
+        end})
+    _ElfKingTeleport.Paragraph=ElfKingSection:CreateParagraph({Title='Elf King 重生傳送狀態',Content='已關閉'})
+    local FinalAreaSection=Activities:CreateSection({Name='最後區域重生傳送',Side='right'})
+    toggle(FinalAreaSection,'最後區域重生傳送','bFinalAreaTeleport',
+        '最後防守進入／重生後，依序往前、往上直接傳送並保持固定位置',_FinalAreaTeleport.Apply)
+    --[[
+        調整第一段水平前進距離，沿用已記錄的重生位置與朝向。
+        @param Value 第一段往前距離，範圍 0–1000 studs。
+    ]]
+    FinalAreaSection:CreateSlider({Name='先往前傳送距離',Flag='TWR_FinalAreaForwardDistance',Range={0,1000},Increment=1,
+        CurrentValue=S.FinalAreaForwardDistance,Suffix=' studs',Callback=function(Value)
+            S.FinalAreaForwardDistance=Value
+            _FinalAreaTeleport.Apply()
+        end})
+    --[[
+        調整第二段垂直上移距離；仍先完成第一段水平傳送。
+        @param Value 第二段往上距離，範圍 0–1000 studs。
+    ]]
+    FinalAreaSection:CreateSlider({Name='再往上傳送距離',Flag='TWR_FinalAreaUpDistance',Range={0,1000},Increment=1,
+        CurrentValue=S.FinalAreaUpDistance,Suffix=' studs',Callback=function(Value)
+            S.FinalAreaUpDistance=Value
+            _FinalAreaTeleport.Apply()
+        end})
+    _FinalAreaTeleport.Paragraph=FinalAreaSection:CreateParagraph({Title='最後區域重生傳送狀態',Content='已關閉'})
     local boss=extras:CreateSection({Name='Butcher BOSS',Side='right'})
     toggle(boss,'跳過 Butcher 出場演出','SkipBossIntro',
         '略過本機鏡頭與操作限制；演出期間能否造成傷害仍由伺服器決定',updateBossIntro)
@@ -3409,7 +3407,8 @@ local setupOK, setupError=pcall(function()
         _PresentCollector.Apply()
         _RegionTravel.Apply()
         _SantaFollow.Apply()
-        _AutoDodge.Apply()
+        _ElfKingTeleport.Apply()
+        _FinalAreaTeleport.Apply()
     end
     local configTab=Window:CreateTab('設定','settings')
     local configSection=configTab:CreateSection({Name='設定保存與載入',Side='full'})
