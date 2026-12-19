@@ -52,7 +52,7 @@ local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false, bAutoRegions=false}
 S.bFpsBoost = false
 S.bAutoDodge = false
-S.DodgeDistance = 18
+S.DodgeDistance = 20
 S.bAutoSanta = false
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
@@ -2561,7 +2561,7 @@ do
             or _SantaFollow.IsBusy() or _PresentCollector.IsBusy()
     end
 
-    local MIN_GAP = 8
+    local MIN_GAP = 20
     local FALL_MARGIN = 30
     local MAX_CHARACTER_PARTS = 128
     local _Hover
@@ -2820,9 +2820,9 @@ do
     function _AutoDodge.Apply()
         if _bStopped then S.bAutoDodge = false end
         _ReleaseHover(true)
-        local Distance = tonumber(S.DodgeDistance) or 18
-        if Distance ~= Distance then Distance = 18 end
-        S.DodgeDistance = math.clamp(Distance,8,40)
+        local Distance = tonumber(S.DodgeDistance) or MIN_GAP
+        if Distance ~= Distance then Distance = MIN_GAP end
+        S.DodgeDistance = math.clamp(Distance,MIN_GAP,40)
         _DodgeElapsed,_DodgeNextAt,_HoverError = 0,0,nil
         _SetStatus(_AutoDodge,'自動閃避狀態',if S.bAutoDodge then '等待射程內怪物，準備在目標下方懸浮' else '已關閉')
     end
@@ -3210,7 +3210,7 @@ local setupOK, setupError=pcall(function()
         調整目標下方的懸浮距離，保留原設定旗標與其他自動化設定。
         @param Value 下方距離，單位為 studs。
     ]]
-    DodgeSection:CreateSlider({Name='下方懸浮距離',Flag='TWR_DodgeDistance',Range={8,40},Increment=1,
+    DodgeSection:CreateSlider({Name='下方懸浮距離',Flag='TWR_DodgeDistance',Range={20,40},Increment=1,
         CurrentValue=S.DodgeDistance,Suffix=' studs',Callback=function(Value)
             S.DodgeDistance=Value
             _AutoDodge.Apply()
