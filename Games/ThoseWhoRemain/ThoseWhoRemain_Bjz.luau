@@ -1556,6 +1556,9 @@ local function _GetLiveRoot(): BasePart?
     return nil
 end
 
+--[[ 交接角色移動前解除懸浮；控制器建立後才會設定，其他功能不依賴其啟用。 ]]
+local _ReleaseDodge
+
 --[[
     聖誕任務禮物的拾取控制器。快照確認目標位於 Ignore.Presents，
     並由 RE 的 PresentTaken / {Present, By} 回報結果。
@@ -1593,6 +1596,7 @@ do
         @param Seconds 暫停自動尋找下一份禮物的秒數。
     ]]
     function _PresentCollector.Pause(Seconds: number)
+        if _ReleaseDodge then _ReleaseDodge(true) end
         _FinishAttempt()
         _ReadyAt = math.max(_ReadyAt, os.clock() + Seconds)
     end
@@ -1691,6 +1695,12 @@ do
         if not Target then
             _Status = '等待可拾取的活動禮物'
             return
+        end
+        if _ReleaseDodge then
+            _ReleaseDodge(true)
+            Root = _GetLiveRoot()
+            if not Root or Target.Parent ~= Folder or Target.PrimaryPart ~= Box then return end
+            Nearest = (Box.Position-Root.Position).Magnitude
         end
         _Attempt = {
             Target = Target, Root = Root, Folder = Folder, Map = workspace:FindFirstChild('Map'),
@@ -2072,6 +2082,7 @@ do
         @param Destination 要抵達的位置與朝向。
     ]]
     local function _Move(Root: BasePart, Destination: CFrame)
+        if _ReleaseDodge then _ReleaseDodge(false) end
         Root.CFrame = Destination
         Root.AssemblyLinearVelocity = Vector3.zero
         Root.AssemblyAngularVelocity = Vector3.zero
@@ -2430,28 +2441,21 @@ end
 
 
 --[[
-    聖誕老人跟隨與高處閃避各自持有開關，共用一條低頻更新連線。
-    使用既有 Infected 適配器與官方空間查詢／尋路，不引入額外 Executor hook 或第三方碰撞引擎。
-    NoPath 僅代表目前客戶端導航沒有找到一般路徑，不代表能阻止 Boss 特殊或遠程攻擊。
-    https://create.roblox.com/docs/characters/pathfinding
-    https://create.roblox.com/docs/reference/engine/classes/WorldRoot
+    聖誕老人跟隨與目標下方懸浮各自持有開關，活動移動永遠優先。
+    使用原生 AlignPosition 與 PreSimulation，不固定 Anchored、不修改地圖或怪物碰撞。
+    https://create.roblox.com/docs/physics/mover-constraints
+    https://create.roblox.com/docs/reference/engine/classes/AlignPosition
 ]]
 local _SantaFollow = {}
 local _AutoDodge = {}
 local _MovementAutomation = {}
 do
     local UPDATE_SECONDS = 0.2
-    local FOOTPRINT = {
-        Vector3.zero, Vector3.new(1.1,0,1.1), Vector3.new(-1.1,0,1.1),
-        Vector3.new(1.1,0,-1.1), Vector3.new(-1.1,0,-1.1),
-    }
     local _HeartbeatConnection
     local _bStopped = false
     local _SantaElapsed, _SantaNextAt = 0, 0
     local _DodgeElapsed, _DodgeNextAt = 0, 0
-    local _SantaObserved, _DodgeObserved
-    local _RayParams, _OverlapParams
-    local _FilterCharacter, _FilterInfected, _FilterGroup
+    local _SantaObserved
 
     --[[
         只在狀態有變化時更新對應功能的段落；UI 關閉不影響另一個功能。
@@ -2557,391 +2561,305 @@ do
             or _SantaFollow.IsBusy() or _PresentCollector.IsBusy()
     end
 
-    local SEARCH_RADIUS = 120
-    local SEARCH_RETRY = 4
-    local SEARCH_TIMEOUT = 8
-    local MAX_SURFACES = 192
-    local MAX_CANDIDATES = 3
-    local MAX_PATH_CHECKS = 3
-    local _Search, _Perch
-    local _ScanParams, _SightParams
-    local _FilterMap, _FilterIgnore
-    local _Rejected = setmetatable({},{__mode='k'})
+    local MIN_GAP = 8
+    local FALL_MARGIN = 30
+    local MAX_CHARACTER_PARTS = 128
+    local _Hover
+    local _HoverError
 
     --[[
-        取得既有目標選取範圍附近的存活怪物，供搜尋與傳送前重新確認。
-        @param Root 目前角色根部。
-        @param Infected 已確認的怪物容器。
-        @return 怪物與目前瞄準部位的列表。
-        @return 最近怪物的外緣距離。
+        寫入單一屬性，供還原時隔離失效或已移除的物件。
+        @param Object 要寫入的物件。
+        @param Key 原生屬性名稱。
+        @param Value 原生屬性值。
     ]]
-    local function _GatherThreats(Root,Infected)
-        local Threats,Nearest = {},math.huge
-        for _, Model in ipairs(Infected:GetChildren()) do
-            if valid(Model) then
-                local Part = Model:FindFirstChild('HumanoidRootPart')
-                local Target = (S.Head and Model:FindFirstChild('Head')) or Part
-                if Part and Part:IsA('BasePart') and Target and Target:IsA('BasePart') then
-                    local Distance = (Part.Position-Root.Position).Magnitude
-                    if Distance <= (tonumber(S.Distance) or 1500)+SEARCH_RADIUS then
-                        Threats[#Threats+1] = {Model=Model,Part=Part,Target=Target,HalfHeight=Part.Size.Y*0.5}
-                        Nearest = math.min(Nearest,Distance-math.min(12,math.max(Part.Size.X,Part.Size.Z)*0.5))
-                    end
-                end
-            end
-        end
-        return Threats,Nearest
-    end
-
-    --[[ 取消搜尋並釋放原生 Path；版本物件失效後不得再傳送角色。 ]]
-    local function _CancelSearch()
-        local Search = _Search
-        _Search = nil
-        if not Search then return end
-        if Search.Thread and Search.Thread ~= coroutine.running() and coroutine.status(Search.Thread) ~= 'dead' then
-            pcall(task.cancel,Search.Thread)
-        end
-        if Search.Path then pcall(Search.Path.Destroy,Search.Path); Search.Path = nil end
-    end
+    local function _WriteHover(Object,Key,Value) Object[Key] = Value end
 
     --[[
-        重用場景、站立與射線查詢參數；射線遮擋與 Silent Aim 採用相同排除範圍。
-        @param Root 目前角色根部。
-        @param Infected 已確認的怪物資料夾。
-        @param Map 目前地圖。
+        依目前最大瞄準距離與墜落銷毀界線，計算怪物正下方的位置。
+        @param Root 本機存活角色根部。
+        @param Model 候選怪物。
+        @param Folder 目前 Infected 資料夾。
+        @return 下方懸浮座標，不符合條件時為 nil。
+        @return 怪物根部，不符合條件時為 nil。
     ]]
-    local function _PrepareQueries(Root,Infected,Map)
-        local Group = Root.CollisionGroup
-        local Ignore = workspace:FindFirstChild('Ignore')
-        if not _RayParams then
-            _RayParams = RaycastParams.new()
-            _RayParams.FilterType, _RayParams.RespectCanCollide = Enum.RaycastFilterType.Exclude,true
-            _OverlapParams = OverlapParams.new()
-            _OverlapParams.FilterType, _OverlapParams.RespectCanCollide = Enum.RaycastFilterType.Exclude,true
-            _OverlapParams.MaxParts = 1
-            _ScanParams = OverlapParams.new()
-            _ScanParams.FilterType, _ScanParams.RespectCanCollide = Enum.RaycastFilterType.Include,true
-            _ScanParams.MaxParts = MAX_SURFACES
-            _SightParams = RaycastParams.new()
-            _SightParams.FilterType = Enum.RaycastFilterType.Exclude
-        end
-        if _FilterCharacter ~= Root.Parent or _FilterInfected ~= Infected or _FilterGroup ~= Group
-            or _FilterMap ~= Map or _FilterIgnore ~= Ignore then
-            _FilterCharacter, _FilterInfected, _FilterGroup = Root.Parent,Infected,Group
-            _FilterMap, _FilterIgnore = Map,Ignore
-            local Filter = {Root.Parent,Infected}
-            _RayParams.FilterDescendantsInstances, _OverlapParams.FilterDescendantsInstances = Filter,Filter
-            _ScanParams.FilterDescendantsInstances = {Map}
-            local SightFilter = {Root.Parent,Infected}
-            if Ignore then SightFilter[#SightFilter+1] = Ignore end
-            _SightParams.FilterDescendantsInstances = SightFilter
-            _RayParams.CollisionGroup, _OverlapParams.CollisionGroup, _ScanParams.CollisionGroup = Group,Group,Group
-        end
-    end
-
-    --[[
-        核對射程並避免把角色放在無法射擊的封閉屋頂；不改動瞄準開關。
-        @param Position 候選角色根部位置。
-        @param Threat 已確認存活的怪物與瞄準部位。
-        @return true 表示位置仍在既有最大距離內，且未開穿牆時射線沒有遮擋。
-    ]]
-    local function _CanShootFrom(Position,Threat)
-        if not Threat.Target.Parent or not valid(Threat.Model) then return false end
+    local function _HoverGoal(Root,Model,Folder)
+        if not Model or Model.Parent ~= Folder or not valid(Model) then return nil end
+        local Part = Model:FindFirstChild('HumanoidRootPart')
+        local Aim = (S.Head and Model:FindFirstChild('Head')) or Part
+        if not Part or not Part:IsA('BasePart') or not Aim or not Aim:IsA('BasePart') then return nil end
         local Range = tonumber(S.Distance) or 1500
-        local Origin = Position+Vector3.new(0,1.5,0)
-        if (Threat.Target.Position-Position).Magnitude > math.max(0,Range-8) then return false end
-        return S.Wallbang or workspace:Raycast(Origin,Threat.Target.Position-Origin,_SightParams) == nil
+        if Range ~= Range or Range < MIN_GAP+8 or (Aim.Position-Root.Position).Magnitude > Range then return nil end
+        local Relative = Aim.Position-Part.Position
+        local VerticalSquared = (Range-8)^2-Relative.X^2-Relative.Z^2
+        if VerticalSquared <= 0 then return nil end
+        local RangeGap = math.sqrt(VerticalSquared)-Relative.Y
+        local FallY = workspace.FallenPartsDestroyHeight
+        if type(FallY) ~= 'number' or FallY ~= FallY then return nil end
+        local Gap = math.min(S.DodgeDistance,RangeGap,Part.Position.Y-FallY-FALL_MARGIN)
+        if Gap < MIN_GAP then return nil end
+        return Part.Position-Vector3.new(0,Gap,0),Part
     end
 
     --[[
-        確認高處與近身怪物有垂直間隔，且仍有可射擊的目標。
-        @param Position 角色根部候選位置。
-        @param Height 角色根部與站立面的距離。
-        @param Threats 本次存活怪物資料。
-        @return true 表示高處與射程條件都通過。
+        優先沿用目前怪物或瞄準快取，再選取射程內最近的有效怪物。
+        @param Root 本機存活角色根部。
+        @param Folder 目前 Infected 資料夾。
+        @return 有效的目標模型，找不到時為 nil。
+        @return 懸浮座標，找不到時為 nil。
+        @return 怪物根部，找不到時為 nil。
     ]]
-    local function _AssessPerch(Position,Height,Threats)
-        local bInRange = false
-        local Margin = math.clamp(S.DodgeDistance,14,24)
-        for _, Threat in ipairs(Threats) do
-            if Threat.Part.Parent and valid(Threat.Model) then
-                local Delta = Position-Threat.Part.Position
-                if Delta.X*Delta.X+Delta.Z*Delta.Z < (S.DodgeDistance+20)^2
-                    and Position.Y-Height-Threat.Part.Position.Y-Threat.HalfHeight < Margin then return false end
-                if not bInRange and _CanShootFrom(Position,Threat) then bInRange = true end
+    local function _ChooseHoverTarget(Root,Folder)
+        local Current = _Hover and _Hover.Target
+        local Position,Part = _HoverGoal(Root,Current,Folder)
+        if Position then return Current,Position,Part end
+        local Cached = targetCache and targetCache.part
+        if Cached and Cached.Parent then
+            Position,Part = _HoverGoal(Root,Cached.Parent,Folder)
+            if Position then return Cached.Parent,Position,Part end
+        end
+        local Best,Destination,BestPart,Nearest = nil,nil,nil,math.huge
+        for _, Model in ipairs(Folder:GetChildren()) do
+            Position,Part = _HoverGoal(Root,Model,Folder)
+            if Position then
+                local Distance = (Part.Position-Root.Position).Magnitude
+                if Distance < Nearest then Best,Destination,BestPart,Nearest = Model,Position,Part,Distance end
             end
         end
-        return bInRange
+        return Best,Destination,BestPart
     end
 
     --[[
-        只接受仍在本次角色、地圖、任務與設定中的搜尋；其他功能取得移動權就取消。
-        @param Search 本次非同步搜尋。
-        @return true 表示搜尋仍可繼續。
+        只記錄角色部件的碰撞；不變更 Humanoid、Anchored、CanQuery 或地圖碰撞。
+        @param Hover 本次懸浮狀態。
+        @param Part 新增或目前既有的角色後代。
     ]]
-    local function _StillCurrent(Search)
+    local function _TrackCollision(Hover,Part)
+        if _Hover ~= Hover or not Part:IsA('BasePart') or not Part:IsDescendantOf(Hover.Root.Parent) then return end
+        if not Hover.Parts[Part] then
+            assert(Hover.PartCount < MAX_CHARACTER_PARTS,'角色部件過多，無法安全還原碰撞')
+            Hover.Parts[Part] = {Before=Part.CanCollide}
+            Hover.PartCount = Hover.PartCount+1
+        end
+        Part.CanCollide = false
+    end
+
+    --[[
+        優先回到進入懸浮前的地面，原位置卸載時改用目標附近已確認的地面。
+        @param Hover 本次懸浮狀態。
+        @return 可恢復的位置，沒有已確認地面時為 nil。
+    ]]
+    local function _ReturnFromHover(Hover)
+        local Points = {Hover.Origin.Position}
+        if Hover.Probe then
+            Points[#Points+1] = Hover.Probe+Vector3.new(8,0,0)
+            Points[#Points+1] = Hover.Probe
+        end
+        for _, Point in ipairs(Points) do
+            local Hit = workspace:Raycast(Point+Vector3.new(0,4,0),Vector3.new(0,-24,0),Hover.RayParams)
+            if Hit and Hit.Normal.Y >= 0.7 and Hit.Material ~= Enum.Material.Water then
+                return CFrame.new(Point.X,Hit.Position.Y+Hover.StandHeight,Point.Z)*Hover.Root.CFrame.Rotation
+            end
+        end
+        return nil
+    end
+
+    --[[
+        同時接受模擬前的位置與本次約束目標，避免目標突然移動時無法安全解除。
+        @param Hover 本次懸浮狀態。
+        @param Root 要判斷位置所有權的角色根部。
+        @return true 表示角色仍位於本功能持有的位置附近。
+    ]]
+    local function _OwnHoverPosition(Hover,Root)
+        return (Root.Position-Hover.LastPosition).Magnitude <= 12
+            or (Hover.PreviousPosition and (Root.Position-Hover.PreviousPosition).Magnitude <= 12) or false
+    end
+
+    --[[
+        先釋放懸浮約束，再還原仍由本功能持有的碰撞；不覆蓋其他功能的新位置。
+        @param bRestore true 表示仍在本次懸浮位置時返回地面；false 用於即將發生的區域傳送。
+    ]]
+    local function _ReleaseHover(bRestore)
+        local Hover = _Hover
+        _Hover = nil
+        if not Hover then return end
+        if Hover.Physics then Hover.Physics:Disconnect(); Hover.Physics = nil end
+        if Hover.Added then Hover.Added:Disconnect(); Hover.Added = nil end
+        if Hover.Align then pcall(_WriteHover,Hover.Align,'Enabled',false); pcall(destroyOwned,Hover.Align) end
+        if Hover.Attachment then pcall(destroyOwned,Hover.Attachment) end
         local Root = _GetLiveRoot()
-        return _Search == Search and not _bStopped and alive and S.bAutoDodge and Root == Search.Root
-            and Search.Map == workspace:FindFirstChild('Map') and Search.Step == workspace:GetAttribute('Step')
-            and Search.Range == S.Distance and Search.Wallbang == S.Wallbang and Search.Head == S.Head
-            and os.clock() <= Search.Deadline and (Root.Position-Search.Origin).Magnitude <= 6
-            and not _YieldDodge(Root)
-    end
-
-    --[[
-        確認高處有完整腳下支撐與身體空間，不建立懸空平台或改變角色物理設定。
-        @param Root 正在回合內的角色根部。
-        @param Surface 候選平台表面座標。
-        @param Height 目前角色站立高度。
-        @return 可站立的位置，條件不符時為 nil。
-        @return 實際承載角色的地圖部件，失敗時為 nil。
-    ]]
-    local function _StandingPoint(Root,Surface,Height)
-        local Highest, Support = -math.huge,nil
-        for _, Offset in ipairs(FOOTPRINT) do
-            local Hit = workspace:Raycast(Surface+Offset+Vector3.new(0,4,0),Vector3.new(0,-8,0),_RayParams)
-            if not Hit or Hit.Normal.Y < 0.85 or Hit.Material == Enum.Material.Water
-                or not Hit.Instance:IsA('BasePart') or not Hit.Instance.Anchored
-                or not Hit.Instance:IsDescendantOf(_FilterMap) or math.abs(Hit.Position.Y-Surface.Y) > 1 then return nil end
-            if Hit.Position.Y > Highest then Highest = Hit.Position.Y end
-            Support = Support or Hit.Instance
-        end
-        local Position = Vector3.new(Surface.X,Highest+Height,Surface.Z)
-        local Size = Vector3.new(math.max(2,Root.Size.X)+0.6,Height+2.8,math.max(2,Root.Size.Z)+0.6)
-        local Center = Position+Vector3.new(0,(3.2-Height)*0.5,0)
-        if #workspace:GetPartBoundsInBox(CFrame.new(Center),Size,_OverlapParams) > 0 then return nil end
-        return Position,Support
-    end
-
-    --[[
-        排除門、任務入口及互動物件；只把地圖穩定水平部件作為高處候選。
-        @param Part 空間查詢回傳的部件。
-        @param Map 目前地圖。
-        @return true 表示可評估部件的上表面。
-    ]]
-    local function _StableSurface(Part,Map)
-        if not Part:IsA('BasePart') or not Part.Anchored or not Part.CanCollide or not Part:IsDescendantOf(Map)
-            or Part.Size.X < 4.5 or Part.Size.Z < 4.5 or Part.CFrame.UpVector.Y < 0.95 then return false end
-        local Ancestor = Part
-        while Ancestor and Ancestor ~= Map do
-            if Ancestor.Name == 'Checkpoint Doors' or Ancestor.Name == 'Interact' or Ancestor.Name == 'RunwayLights'
-                or Ancestor:FindFirstChildOfClass('Humanoid') or Ancestor:FindFirstChildOfClass('ProximityPrompt')
-                or Ancestor:FindFirstChildOfClass('ClickDetector') then return false end
-            Ancestor = Ancestor.Parent
-        end
-        return true
-    end
-
-    --[[
-        排序近處怪物，讓可到達性檢查優先涵蓋最接近候選高處的怪物。
-        @param A 第一隻怪物及距離。
-        @param B 第二隻怪物及距離。
-        @return true 表示 A 更接近。
-    ]]
-    local function _Nearer(A,B) return A.Distance < B.Distance end
-
-    --[[
-        使用可跳躍與攀爬的導航代理，拒絕已知可通往高處的路徑。
-        僅把正常完成且狀態為 NoPath 當成沒有找到一般路徑；錯誤與逾時不算安全。
-        @param Search 本次可取消的搜尋。
-        @param Candidate 已確認可站立且仍在射程內的位置。
-        @return true 表示附近代表怪物未找到一般路徑；不代表免疫特殊攻擊。
-    ]]
-    local function _CheckPaths(Search,Candidate)
-        local Nearest = {}
-        for _, Threat in ipairs(Search.Threats) do
-            if Threat.Part.Parent and valid(Threat.Model) then
-                local Distance = (Threat.Part.Position-Candidate.Position).Magnitude
-                if Distance <= SEARCH_RADIUS+40 then Nearest[#Nearest+1] = {Threat=Threat,Distance=Distance} end
+        local Human = Root and Root.Parent:FindFirstChildOfClass('Humanoid')
+        local Deck = Root and Root.Parent:GetAttribute('SleighDeck')
+        if bRestore and Root == Hover.Root and Human and Hover.Map == workspace:FindFirstChild('Map')
+            and not Human.Sit and not Human.SeatPart and not (type(Deck) == 'number' and Deck > 0)
+            and _OwnHoverPosition(Hover,Root) then
+            local bFound,Frame = pcall(_ReturnFromHover,Hover)
+            if bFound and Frame then
+                pcall(_WriteHover,Root,'CFrame',Frame)
+                pcall(_WriteHover,Root,'AssemblyLinearVelocity',Vector3.zero)
+                pcall(_WriteHover,Root,'AssemblyAngularVelocity',Vector3.zero)
             end
         end
-        table.sort(Nearest,_Nearer)
-        if #Nearest == 0 then return false end
-        for Index = 1,math.min(MAX_PATH_CHECKS,#Nearest) do
-            if not _StillCurrent(Search) then return false end
-            local Path = game:GetService('PathfindingService'):CreatePath({AgentRadius=1,AgentHeight=4,
-                AgentCanJump=true,AgentCanClimb=true,WaypointSpacing=4})
-            Search.Path = Path
-            local bSuccess = pcall(Path.ComputeAsync,Path,Nearest[Index].Threat.Part.Position,Candidate.Position)
-            if Search.Path ~= Path then return false end
-            local Status = Path.Status
-            Search.Path = nil
-            pcall(Path.Destroy,Path)
-            if not _StillCurrent(Search) or not bSuccess or Status ~= Enum.PathStatus.NoPath then return false end
+        for Part,Record in pairs(Hover.Parts) do
+            if Part.CanCollide == false then pcall(_WriteHover,Part,'CanCollide',Record.Before) end
         end
-        return true
+        table.clear(Hover.Parts)
+        _DodgeNextAt = os.clock()+0.5
+    end
+    _AutoDodge.Release = _ReleaseHover
+    _ReleaseDodge = _ReleaseHover
+
+    --[[
+        物理模擬前更新單一目標位置與角色碰撞；不重新掃描怪物或整個場景。
+        @param Hover 正在執行的懸浮狀態。
+    ]]
+    local function _HoverPhysics(Hover)
+        if _Hover ~= Hover then return end
+        local Root = _GetLiveRoot()
+        if _bStopped or not alive or not S.bAutoDodge or Root ~= Hover.Root
+            or Hover.Map ~= workspace:FindFirstChild('Map') then _ReleaseHover(false); return end
+        if _YieldDodge(Root) or Hover.Step ~= workspace:GetAttribute('Step') then _ReleaseHover(true); return end
+        if Hover.Error then error(Hover.Error) end
+        if not _OwnHoverPosition(Hover,Root) then _ReleaseHover(false); return end
+        local Folder = infectedFolder()
+        local Position,Part = _HoverGoal(Root,Hover.Target,Folder)
+        if not Position or not Hover.Align.Parent or not Hover.Attachment.Parent then _ReleaseHover(true); return end
+        for Body,Record in pairs(Hover.Parts) do
+            if not Body:IsDescendantOf(Root.Parent) then
+                if Body.CanCollide == false then pcall(_WriteHover,Body,'CanCollide',Record.Before) end
+                Hover.Parts[Body] = nil
+                Hover.PartCount = Hover.PartCount-1
+            elseif Body.CanCollide then
+                Record.Before = true
+                Body.CanCollide = false
+            end
+            if _Hover ~= Hover then return end
+        end
+        Hover.PreviousPosition,Hover.LastPosition,Hover.Probe = Root.Position,Position,Part.Position
+        Hover.Align.Position = Position
     end
 
     --[[
-        在有界的附近地圖部件中尋找有支撐、在射程內且未找到一般抵達路徑的高處。
-        非同步工作每批讓出執行權，任何階段都不阻塞區域傳送。
-        @param Search 角色、地圖、怪物與截止時間的快照。
+        一次建立位置約束與必要事件，停用或其他功能移動前可完整釋放。
+        @param Root 本機角色根部。
+        @param Model 要跟隨的怪物。
+        @param Position 怪物正下方的有效座標。
+        @param Part 怪物根部。
+        @param Folder 目前 Infected 容器。
+        @return true 表示已開始懸浮；false 表示初始化已取消或沒有可返回的地面。
         使用範例：
         ```lua
         S.bAutoDodge = true
         _AutoDodge.Apply()
-        _AutoDodge.Update(0.2) -- 接近怪物時啟動可取消搜尋。
+        _AutoDodge.Update(0.2) -- 尋找射程內目標，並保留活動移動的優先權。
         ```
     ]]
-    local function _SearchPerch(Search)
-        local Root,Map = Search.Root,Search.Map
-        local Ground = workspace:Raycast(Root.Position+Vector3.new(0,1,0),Vector3.new(0,-11,0),_RayParams)
-        if not Ground or Ground.Normal.Y < 0.7 or Ground.Material == Enum.Material.Water then return end
-        local Ignore = workspace:FindFirstChild('Ignore')
-        local Sleigh = Ignore and Ignore:FindFirstChild('MissionSleigh')
-        if (Sleigh and Ground.Instance:IsDescendantOf(Sleigh))
-            or (Ground.Instance:IsA('BasePart') and not Ground.Instance.Anchored) then return end
+    local function _StartHover(Root,Model,Position,Part,Folder)
+        assert(Run.PreSimulation and type(Run.PreSimulation.Connect) == 'function','目前無法使用 PreSimulation 懸浮更新')
+        local Params = RaycastParams.new()
+        Params.FilterType,Params.RespectCanCollide = Enum.RaycastFilterType.Exclude,true
+        Params.FilterDescendantsInstances = {Root.Parent,Folder}
+        local Ground = workspace:Raycast(Root.Position+Vector3.new(0,2,0),Vector3.new(0,-12,0),Params)
+        if not Ground or Ground.Normal.Y < 0.7 or Ground.Material == Enum.Material.Water then return false end
         local Height = Root.Position.Y-Ground.Position.Y
-        if Height < 1 or Height > 8 then return end
-        local Parts = workspace:GetPartBoundsInRadius(Search.Origin+Vector3.new(0,30,0),SEARCH_RADIUS,_ScanParams)
-        local Raw = {}
-        for Index,Part in ipairs(Parts) do
-            if not _StillCurrent(Search) then return end
-            if _StableSurface(Part,Map) and (_Rejected[Part] or 0) <= os.clock() then
-                local HalfX,HalfZ = Part.Size.X*0.5-1.75,Part.Size.Z*0.5-1.75
-                local Relative = Part.CFrame:PointToObjectSpace(Search.Origin)
-                local X,Z = math.clamp(Relative.X,-HalfX,HalfX),math.clamp(Relative.Z,-HalfZ,HalfZ)
-                local Points = {Vector3.new(X,Part.Size.Y*0.5,Z),Vector3.new(-HalfX,Part.Size.Y*0.5,Z),
-                    Vector3.new(HalfX,Part.Size.Y*0.5,Z),Vector3.new(X,Part.Size.Y*0.5,-HalfZ),Vector3.new(X,Part.Size.Y*0.5,HalfZ)}
-                for _, Point in ipairs(Points) do
-                    local Surface = Part.CFrame:PointToWorldSpace(Point)
-                    local Position = Surface+Vector3.new(0,Height,0)
-                    if (Search.bWasPerched or Surface.Y >= Ground.Position.Y+14)
-                        and (Position-Search.Origin).Magnitude <= SEARCH_RADIUS and _AssessPerch(Position,Height,Search.Threats) then
-                        Raw[#Raw+1] = {Surface=Surface,Score=(Position-Search.Origin).Magnitude}
-                    end
-                end
-            end
-            if Index % 16 == 0 then task.wait() end
+        if Height < 1 or Height > 8 then return false end
+        local Hover = {Root=Root,Target=Model,Map=workspace:FindFirstChild('Map'),Step=workspace:GetAttribute('Step'),
+            Origin=Root.CFrame,LastPosition=Root.Position,PreviousPosition=Root.Position,Probe=Part.Position,
+            StandHeight=Height,RayParams=Params,Parts={},PartCount=0}
+        _Hover = Hover
+        Hover.Attachment = newOwned('Attachment',Root)
+        if _Hover ~= Hover then destroyOwned(Hover.Attachment); return false end
+        Hover.Attachment.Name = 'TwrDodgeAttachment'
+        Hover.Align = newOwned('AlignPosition',Root)
+        if _Hover ~= Hover then destroyOwned(Hover.Align); return false end
+        Hover.Align.Name = 'TwrDodgeHover'
+        Hover.Align.Enabled = false
+        Hover.Align.Mode = Enum.PositionAlignmentMode.OneAttachment
+        Hover.Align.Attachment0 = Hover.Attachment
+        Hover.Align.ApplyAtCenterOfMass = true
+        Hover.Align.ReactionForceEnabled = false
+        Hover.Align.RigidityEnabled = true
+        Hover.Align.Position = Position
+        for _, Body in ipairs(Root.Parent:GetDescendants()) do
+            _TrackCollision(Hover,Body)
+            if _Hover ~= Hover then return false end
         end
         --[[
-            優先驗證距離目前角色較近的安全高處，限制導航工作數量。
-            @param A 第一個表面候選。
-            @param B 第二個表面候選。
-            @return true 表示 A 應先檢查。
+            裝備或角色部件稍後出現時納入同一份可還原碰撞記錄。
+            @param Body 新增的角色後代。
         ]]
-        table.sort(Raw,function(A,B) return A.Score < B.Score end)
-        local Checked,Seen,Supports = 0,{},{}
-        for _, Entry in ipairs(Raw) do
-            if not _StillCurrent(Search) or Checked >= MAX_CANDIDATES then return end
-            local Key = string.format('%.0f:%.0f:%.0f',Entry.Surface.X,Entry.Surface.Y,Entry.Surface.Z)
-            if Seen[Key] then continue end
-            Seen[Key] = true
-            local Position,Support = _StandingPoint(Root,Entry.Surface,Height)
-            if not Position or Supports[Support] or (_Rejected[Support] or 0) > os.clock()
-                or not _AssessPerch(Position,Height,Search.Threats) then continue end
-            Supports[Support] = true
-            Checked = Checked+1
-            local Candidate = {Position=Position,Support=Support,Height=Height,Root=Root,Map=Map}
-            if workspace.StreamingEnabled then
-                if type(LP.RequestStreamAroundAsync) ~= 'function' then return end
-                local bLoaded = pcall(LP.RequestStreamAroundAsync,LP,Position,2)
-                if not bLoaded or not _StillCurrent(Search) then return end
-            end
-            if not _CheckPaths(Search,Candidate) then
-                if not _StillCurrent(Search) then return end
-                _Rejected[Support] = os.clock()+20
-                continue
-            end
-            if not _StillCurrent(Search) or not Support:IsDescendantOf(Map) then return end
-            -- 路徑計算可能等待；移動前重新驗證站立面、怪物位置與射程。
-            local Rechecked = _StandingPoint(Root,Entry.Surface,Height)
-            local Infected = infectedFolder()
-            if not Infected then return end
-            local CurrentThreats = _GatherThreats(Root,Infected)
-            if not Rechecked or (Rechecked-Position).Magnitude > 0.5
-                or not _AssessPerch(Position,Height,CurrentThreats) then continue end
-            if not _StillCurrent(Search) then return end
-            Root.CFrame = CFrame.new(Position)*Root.CFrame.Rotation
-            Root.AssemblyLinearVelocity,Root.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
-            _Perch = Candidate
-            Search.bMoved = true
-            _SetStatus(_AutoDodge,'自動閃避狀態','已移至射程內高處；附近怪物未找到一般抵達路徑')
-            return
+        Hover.Added = Root.Parent.DescendantAdded:Connect(function(Body)
+            if _Hover ~= Hover then return end
+            local bSuccess,Message = pcall(_TrackCollision,Hover,Body)
+            if not bSuccess then Hover.Error = tostring(Message) end
+        end)
+        --[[ 每次模擬前跟隨目標，錯誤時先清理，交由低頻狀態更新停用本功能。 ]]
+        Hover.Physics = Run.PreSimulation:Connect(function()
+            local bSuccess,Message = pcall(_HoverPhysics,Hover)
+            if not bSuccess then _HoverError = tostring(Message); _ReleaseHover(true) end
+        end)
+        local CurrentPosition = _HoverGoal(Root,Model,infectedFolder())
+        if _Hover ~= Hover or not alive or not S.bAutoDodge or not CurrentPosition or Root ~= _GetLiveRoot()
+            or Hover.Map ~= workspace:FindFirstChild('Map') or Hover.Step ~= workspace:GetAttribute('Step')
+            or (Root.Position-Hover.Origin.Position).Magnitude > 6 or _YieldDodge(Root) then
+            _ReleaseHover(true)
+            return false
         end
+        Position = CurrentPosition
+        Hover.Align.Position = Position
+        if _Hover ~= Hover or not alive or not S.bAutoDodge then return false end
+        Hover.LastPosition = Position
+        Root.CFrame = CFrame.new(Position)*Root.CFrame.Rotation
+        if _Hover ~= Hover or not alive or not S.bAutoDodge then return false end
+        Root.AssemblyLinearVelocity,Root.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+        Hover.Align.Enabled = true
+        return true
     end
 
-    --[[
-        隔離非同步查詢錯誤，不將查詢失敗誤判為怪物無法抵達。
-        @param Search 本次搜尋物件。
-    ]]
-    local function _RunSearch(Search)
-        local bSuccess,Message = pcall(_SearchPerch,Search)
-        if Search.Path then pcall(Search.Path.Destroy,Search.Path); Search.Path = nil end
-        if _Search ~= Search then return end
-        Search.bDone = true
-        if not bSuccess then Search.Error = tostring(Message) end
-    end
-
-    --[[ 清除高處搜尋與舊角色引用，套用有界的怪物觸發距離。 ]]
+    --[[ 關閉舊懸浮並驗證下方距離，沿用原設定旗標以保留保存相容性。 ]]
     function _AutoDodge.Apply()
         if _bStopped then S.bAutoDodge = false end
-        _CancelSearch()
+        _ReleaseHover(true)
         local Distance = tonumber(S.DodgeDistance) or 18
         if Distance ~= Distance then Distance = 18 end
         S.DodgeDistance = math.clamp(Distance,8,40)
-        _DodgeElapsed,_DodgeNextAt,_DodgeObserved,_Perch = 0,0,nil,nil
-        _RayParams,_OverlapParams,_ScanParams,_SightParams = nil,nil,nil,nil
-        _FilterCharacter,_FilterInfected,_FilterGroup,_FilterMap,_FilterIgnore = nil,nil,nil,nil,nil
-        _Rejected = setmetatable({},{__mode='k'})
-        _SetStatus(_AutoDodge,'自動閃避狀態',if S.bAutoDodge then '等待怪物靠近，尋找射程內安全高處' else '已關閉')
+        _DodgeElapsed,_DodgeNextAt,_HoverError = 0,0,nil
+        _SetStatus(_AutoDodge,'自動閃避狀態',if S.bAutoDodge then '等待射程內怪物，準備在目標下方懸浮' else '已關閉')
     end
 
     --[[
-        危險靠近時啟動搜尋；已在高處時持續檢查射程，任務移動隨時優先。
-        @param Now 單調時間，供重試與搜尋逾時判斷使用。
+        固定頻率選取怪物；懸浮期間不再執行高處搜尋、場景遍歷或尋路。
+        @param Now 單調時間，供解除後的短暫交接冷卻使用。
     ]]
     local function _Dodge(Now)
+        if _HoverError then local Message = _HoverError; _HoverError = nil; error(Message) end
         local Root = _GetLiveRoot()
-        local Map,Step = workspace:FindFirstChild('Map'),workspace:GetAttribute('Step')
-        if not _DodgeObserved or _DodgeObserved.Root ~= Root or _DodgeObserved.Map ~= Map or _DodgeObserved.Step ~= Step then
-            _CancelSearch()
-            _DodgeObserved = {Root=Root,Map=Map,Step=Step}
-            _DodgeNextAt,_Perch = 0,nil
+        if not Root or not workspace:FindFirstChild('Map') then
+            _ReleaseHover(false)
+            _SetStatus(_AutoDodge,'自動閃避狀態','等待進入回合並存活'); return
         end
-        if not Root or not Map then _SetStatus(_AutoDodge,'自動閃避狀態','等待進入回合並存活'); return end
         if _YieldDodge(Root) then
-            _CancelSearch()
-            _SetStatus(_AutoDodge,'自動閃避狀態','暫停閃避，讓出移動控制'); return
+            _ReleaseHover(true)
+            _SetStatus(_AutoDodge,'自動閃避狀態','暫停懸浮，讓出活動移動控制'); return
         end
-        if _Perch and (_Perch.Root ~= Root or not _Perch.Support:IsDescendantOf(Map)
-            or (Root.Position-_Perch.Position).Magnitude > 6) then _Perch = nil end
-        if _Search then
-            if _Search.bDone then
-                local Search = _Search
-                _CancelSearch()
-                _DodgeNextAt = Now+SEARCH_RETRY
-                if not Search.bMoved then
-                    _SetStatus(_AutoDodge,'自動閃避狀態',if Search.Error then '高處檢查未完成，稍後重試'
-                        else '附近沒有可確認且在射程內的安全高處，稍後重試')
-                end
-                return
-            end
-            if not _StillCurrent(_Search) then
-                _CancelSearch()
-                _DodgeNextAt = Now+1
-                _SetStatus(_AutoDodge,'自動閃避狀態','搜尋已取消，等待目前場景穩定')
-            end
+        if _Hover then
+            _SetStatus(_AutoDodge,'自動閃避狀態',if S.Wallbang then '持續在目標怪物下方懸浮，保持瞄準射程'
+                else '已在目標下方懸浮；地下射擊請搭配子彈穿牆')
             return
         end
+        if Now < _DodgeNextAt then return end
         local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
         if Human.Jump or Human.FloorMaterial == Enum.Material.Air then return end
-        local Infected = infectedFolder()
-        if not Infected then _SetStatus(_AutoDodge,'自動閃避狀態','等待怪物載入'); return end
-        _PrepareQueries(Root,Infected,Map)
-        local Threats,Nearest = _GatherThreats(Root,Infected)
-        if #Threats == 0 then _SetStatus(_AutoDodge,'自動閃避狀態','等待射程內怪物'); return end
-        if _Perch and _AssessPerch(Root.Position,_Perch.Height,Threats) then
-            _SetStatus(_AutoDodge,'自動閃避狀態','維持射程內高處，持續檢查附近怪物'); return
+        local Folder = infectedFolder()
+        if not Folder then _SetStatus(_AutoDodge,'自動閃避狀態','等待怪物載入'); return end
+        local Model,Position,Part = _ChooseHoverTarget(Root,Folder)
+        if not Model then _SetStatus(_AutoDodge,'自動閃避狀態','等待射程內且下方未接近墜落界線的怪物'); return end
+        if _StartHover(Root,Model,Position,Part,Folder) then
+            _SetStatus(_AutoDodge,'自動閃避狀態',if S.Wallbang then '已在目標怪物下方懸浮，持續跟隨'
+                else '已在目標下方懸浮；地下射擊請搭配子彈穿牆')
+        else
+            _SetStatus(_AutoDodge,'自動閃避狀態','等待可確認且能返回的地面位置')
         end
-        if not _Perch and Nearest >= S.DodgeDistance then
-            _SetStatus(_AutoDodge,'自動閃避狀態','目前保持安全距離'); return
-        end
-        if Now < _DodgeNextAt then return end
-        _Search = {Root=Root,Map=Map,Step=Step,Origin=Root.Position,Threats=Threats,
-            Range=S.Distance,Wallbang=S.Wallbang,Head=S.Head,Deadline=Now+SEARCH_TIMEOUT,bWasPerched=_Perch ~= nil}
-        _Search.Thread = task.defer(_RunSearch,_Search)
-        _SetStatus(_AutoDodge,'自動閃避狀態','正在檢查射程內高處與怪物抵達路徑')
     end
 
     --[[
@@ -2974,7 +2892,7 @@ do
     end
 
     --[[
-        固定頻率推進近身閃避，未啟用時不掃描場景或建立查詢參數。
+        低頻選取目標，實際懸浮只在持有的 PreSimulation 連線內更新。
         @param DeltaTime 這次更新經過的秒數。
     ]]
     function _AutoDodge.Update(DeltaTime)
@@ -2993,7 +2911,7 @@ do
         _SantaFollow.Paragraph, _SantaFollow._LastStatus = nil, nil
     end
 
-    --[[ 關閉閃避並釋放查詢參數，不將角色傳回過期的起點。 ]]
+    --[[ 關閉懸浮並釋放約束與碰撞記錄，其他功能已移動角色時不覆蓋新位置。 ]]
     function _AutoDodge.Stop()
         S.bAutoDodge = false
         _AutoDodge.Apply()
@@ -3024,6 +2942,7 @@ do
         if _HeartbeatConnection then _HeartbeatConnection:Disconnect(); _HeartbeatConnection = nil end
         _SantaFollow.Stop()
         _AutoDodge.Stop()
+        if _ReleaseDodge == _AutoDodge.Release then _ReleaseDodge = nil end
     end
 end
 
@@ -3286,12 +3205,12 @@ local setupOK, setupError=pcall(function()
     toggle(items,'無限能量飲料','Energy','持續設定本機角色 Drinked；效果依遊戲判定',updateEnergy)
     local DodgeSection=extras:CreateSection({Name='自動閃避',Side='left'})
     toggle(DodgeSection,'自動閃避怪物','bAutoDodge',
-        '尋找最大瞄準距離內的安全高處，排除已知可抵達的位置；活動移動優先',_AutoDodge.Apply)
+        '持續跟隨射程內怪物的下方；活動移動優先，地下射擊請搭配子彈穿牆',_AutoDodge.Apply)
     --[[
-        調整近身觸發距離並重新開始評估，保留其他自動化的設定。
-        @param Value 安全距離，單位為 studs。
+        調整目標下方的懸浮距離，保留原設定旗標與其他自動化設定。
+        @param Value 下方距離，單位為 studs。
     ]]
-    DodgeSection:CreateSlider({Name='安全距離',Flag='TWR_DodgeDistance',Range={8,40},Increment=1,
+    DodgeSection:CreateSlider({Name='下方懸浮距離',Flag='TWR_DodgeDistance',Range={8,40},Increment=1,
         CurrentValue=S.DodgeDistance,Suffix=' studs',Callback=function(Value)
             S.DodgeDistance=Value
             _AutoDodge.Apply()
