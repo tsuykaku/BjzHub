@@ -51,6 +51,9 @@ local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     Extender=false, Limb='Head', LimbSize=5, LimbTransparency=.8, ResetDead=false,
     Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false, bAutoRegions=false}
 S.bFpsBoost = false
+S.bAutoDodge = false
+S.DodgeDistance = 18
+S.bAutoSanta = false
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
 local adminContext,adminParagraph,cancelAdminGuard
@@ -1595,8 +1598,14 @@ do
     end
 
     --[[
-        同步開關並取消尚未完成的移動；可重複呼叫。
+        讓其他移動功能避開目前尚未結束的拾取與位置還原。
+        @return true 表示目前有尚未完成的禮物拾取。
     ]]
+    function _PresentCollector.IsBusy()
+        return _Attempt ~= nil
+    end
+
+    --[[ 同步開關並取消尚未完成的移動；可重複呼叫。 ]]
     function _PresentCollector.Apply()
         local bRestored, RestoreError = pcall(_FinishAttempt)
         if not bRestored then _LastResult = '還原位置失敗：' .. tostring(RestoreError) end
@@ -2164,46 +2173,6 @@ do
     end
 
     --[[
-        最後一區等待雪橇時，每秒定位至聖誕老人右側 4 studs，沿用目前朝向。
-        來源為原生 Client.Santa 與 Gui.Mission 的 Santa 標籤及 HumanoidRootPart。
-        僅選取 Workspace 內的聖誕老人，排除雪橇上的模型；不修改登乘或過關狀態。
-        @param Root 本次回合內存活的角色根部；暫停禮物後重新確認角色。
-        @param Now 本次輪詢時間，下一次定位至少間隔一秒。
-    ]]
-    local function _WaitNearSanta(Root: BasePart, Now: number)
-        _PresentCollector.Pause(1.25)
-        Root = _GetLiveRoot()
-        if not Root or not alive or not S.bAutoRegions or workspace:GetAttribute('Step') ~= 10 then return end
-        _NextAt = Now + 1
-        local DeckIndex = Root.Parent:GetAttribute('SleighDeck')
-        if type(DeckIndex) == 'number' and DeckIndex > 0 then
-            _SetStatus('伺服器已確認登上雪橇')
-            return
-        end
-        local Ignore = workspace:FindFirstChild('Ignore')
-        local Sleigh = Ignore and Ignore:FindFirstChild('MissionSleigh')
-        local SantaRoot
-        local Nearest = math.huge
-        for _, Santa in ipairs(game:GetService('CollectionService'):GetTagged('Santa')) do
-            if Santa:IsA('Model') and Santa ~= Root.Parent and Santa:IsDescendantOf(workspace)
-                and not (Sleigh and Santa:IsDescendantOf(Sleigh)) then
-                local Part = Santa:FindFirstChild('HumanoidRootPart')
-                if Part and Part:IsA('BasePart') then
-                    local Distance = (Part.Position - Root.Position).Magnitude
-                    if Distance < Nearest then SantaRoot, Nearest = Part, Distance end
-                end
-            end
-        end
-        if not SantaRoot then
-            _SetStatus('等待聖誕老人載入，之後自動傳送到旁邊')
-            return
-        end
-        local Position = (SantaRoot.CFrame * CFrame.new(4, 0, 0)).Position
-        _Move(Root, CFrame.new(Position) * Root.CFrame.Rotation)
-        _SetStatus('持續定位在聖誕老人旁，等待雪橇開放登乘')
-    end
-
-    --[[
         依原生 SleighPath 的甲板判斷登乘位置，使用移動中雪橇的即時座標。
         @param Root 目前回合內存活的角色根部。
         @param Generation 本次更新所屬的開關版本。
@@ -2338,10 +2307,6 @@ do
         if Root ~= _GetLiveRoot() or Map ~= workspace:FindFirstChild('Map') or Step ~= workspace:GetAttribute('Step') then return end
         if not Current then _SetStatus(Reason); return end
         if Current.ToSleigh then _BoardSleigh(Root, Generation); return end
-        if Step == 10 and Current.Objective == 'HOLD OUT FOR THE SLEIGH' then
-            _WaitNearSanta(Root, Now)
-            return
-        end
         local Target, bLine, WaitReason = _FindTarget(Current, Map)
         if Step == 3 and Current.Door == 'Maze1' then
             local Position = if Target then Target.Position else FIRST_MAZE_ENTRANCE.Frame.Position
@@ -2382,8 +2347,20 @@ do
     end
 
     --[[
-        套用開關或設定載入的結果，取消舊的區域傳送等待。
+        只讀取區域移動優先權；戰鬥、防守與補給階段允許獨立閃避。
+        @return true 表示入口、出口、轉場或雪橇登乘正在取得角色控制權。
     ]]
+    function _RegionTravel.IsBusy()
+        if not alive or not S.bAutoRegions then return false end
+        local Current = _ReadStep(workspace:GetAttribute('Step'))
+        return Current ~= nil and (_IsTransitioning() or _Pending ~= nil
+            or Current.Line ~= nil or Current.Door ~= nil or Current.ToSleigh == true)
+    end
+
+    --[[ 提供既有伺服器轉場判定，供獨立移動功能讓出控制。 ]]
+    _RegionTravel.IsTransitioning = _IsTransitioning
+
+    --[[ 套用開關或設定載入的結果，取消舊的區域傳送等待。 ]]
     function _RegionTravel.Apply()
         _CancelStream()
         _Generation = _Generation + 1
@@ -2452,8 +2429,608 @@ do
 end
 
 
+--[[
+    聖誕老人跟隨與高處閃避各自持有開關，共用一條低頻更新連線。
+    使用既有 Infected 適配器與官方空間查詢／尋路，不引入額外 Executor hook 或第三方碰撞引擎。
+    NoPath 僅代表目前客戶端導航沒有找到一般路徑，不代表能阻止 Boss 特殊或遠程攻擊。
+    https://create.roblox.com/docs/characters/pathfinding
+    https://create.roblox.com/docs/reference/engine/classes/WorldRoot
+]]
+local _SantaFollow = {}
+local _AutoDodge = {}
+local _MovementAutomation = {}
+do
+    local UPDATE_SECONDS = 0.2
+    local FOOTPRINT = {
+        Vector3.zero, Vector3.new(1.1,0,1.1), Vector3.new(-1.1,0,1.1),
+        Vector3.new(1.1,0,-1.1), Vector3.new(-1.1,0,-1.1),
+    }
+    local _HeartbeatConnection
+    local _bStopped = false
+    local _SantaElapsed, _SantaNextAt = 0, 0
+    local _DodgeElapsed, _DodgeNextAt = 0, 0
+    local _SantaObserved, _DodgeObserved
+    local _RayParams, _OverlapParams
+    local _FilterCharacter, _FilterInfected, _FilterGroup
+
+    --[[
+        只在狀態有變化時更新對應功能的段落；UI 關閉不影響另一個功能。
+        @param Controller 狀態所屬控制器。
+        @param Title 介面段落標題。
+        @param Message 目前狀態文字。
+    ]]
+    local function _SetStatus(Controller, Title, Message)
+        if Controller._LastStatus == Message then return end
+        Controller._LastStatus = Message
+        if Controller.Paragraph then pcall(Controller.Paragraph.Set, Controller.Paragraph, Title, Message) end
+    end
+
+    --[[
+        保留座位、雪橇登乘及遊戲限制操作的狀態。
+        @param Root 已通過回合與存活檢查的角色根部。
+        @return true 表示允許本功能移動，false 表示應交還遊戲控制。
+    ]]
+    local function _CanMove(Root)
+        local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
+        local Deck = Root.Parent:GetAttribute('SleighDeck')
+        local IntroEnds = workspace:GetAttribute('BossIntroEnds')
+        return Human ~= nil and not Human.Sit and not Human.SeatPart and not Human.PlatformStand
+            and not (type(Deck) == 'number' and Deck > 0)
+            and not (type(IntroEnds) == 'number' and IntroEnds > workspace:GetServerTimeNow())
+    end
+
+    --[[
+        最後防守階段啟用聖誕老人跟隨時，避免閃避把角色移離指定位置。
+        @return true 表示聖誕老人功能具有移動優先權。
+    ]]
+    function _SantaFollow.IsBusy()
+        return not _bStopped and alive and S.bAutoSanta == true
+            and workspace:GetAttribute('Mode') == 'SaveChristmas' and workspace:GetAttribute('Step') == 10
+    end
+
+    --[[ 清除跟隨的舊角色與冷卻，獨立同步聖誕老人開關。 ]]
+    function _SantaFollow.Apply()
+        if _bStopped then S.bAutoSanta = false end
+        _SantaElapsed, _SantaNextAt, _SantaObserved = 0, 0, nil
+        _SetStatus(_SantaFollow, '聖誕老人傳送狀態', if S.bAutoSanta then '等待最後防守雪橇階段' else '已關閉')
+    end
+
+    --[[
+        依即時 Santa 標籤每秒定位至聖誕老人旁，登乘開放後停止。
+        @param Now 目前單調時間，供跟隨節流使用。
+    ]]
+    local function _FollowSanta(Now)
+        local Root = _GetLiveRoot()
+        local Map, Step = workspace:FindFirstChild('Map'), workspace:GetAttribute('Step')
+        if not _SantaObserved or _SantaObserved.Root ~= Root or _SantaObserved.Map ~= Map or _SantaObserved.Step ~= Step then
+            _SantaObserved = {Root=Root, Map=Map, Step=Step}
+            _SantaNextAt = 0
+        end
+        if not Root or not Map then
+            _SetStatus(_SantaFollow, '聖誕老人傳送狀態', '等待進入回合並存活'); return
+        end
+        if not _SantaFollow.IsBusy() then
+            _SetStatus(_SantaFollow, '聖誕老人傳送狀態', if Step == 11 then '雪橇已開放登乘，已停止跟隨'
+                else '等待最後防守雪橇階段'); return
+        end
+        if not _CanMove(Root) then
+            _SetStatus(_SantaFollow, '聖誕老人傳送狀態', '已登乘或角色暫時無法移動'); return
+        end
+        if _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy() then
+            _SetStatus(_SantaFollow, '聖誕老人傳送狀態', '等待區域傳送完成'); return
+        end
+        if Now < _SantaNextAt then return end
+        _SantaNextAt = Now + 1
+        _PresentCollector.Pause(1.25)
+        Root = _GetLiveRoot()
+        if not Root or Root ~= _SantaObserved.Root or Map ~= workspace:FindFirstChild('Map')
+            or not _SantaFollow.IsBusy() or not _CanMove(Root) then return end
+        local Ignore = workspace:FindFirstChild('Ignore')
+        local Sleigh = Ignore and Ignore:FindFirstChild('MissionSleigh')
+        local SantaRoot, Nearest = nil, math.huge
+        for _, Santa in ipairs(game:GetService('CollectionService'):GetTagged('Santa')) do
+            if Santa:IsA('Model') and Santa ~= Root.Parent and Santa:IsDescendantOf(workspace)
+                and not (Sleigh and Santa:IsDescendantOf(Sleigh)) then
+                local Part = Santa:FindFirstChild('HumanoidRootPart')
+                if Part and Part:IsA('BasePart') then
+                    local Distance = (Part.Position - Root.Position).Magnitude
+                    if Distance < Nearest then SantaRoot, Nearest = Part, Distance end
+                end
+            end
+        end
+        if not SantaRoot then
+            _SetStatus(_SantaFollow, '聖誕老人傳送狀態', '等待聖誕老人載入，之後自動傳送到旁邊'); return
+        end
+        local Position = (SantaRoot.CFrame * CFrame.new(4,0,0)).Position
+        Root.CFrame = CFrame.new(Position) * Root.CFrame.Rotation
+        Root.AssemblyLinearVelocity, Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+        _SetStatus(_SantaFollow, '聖誕老人傳送狀態', '持續定位在聖誕老人旁，等待雪橇開放登乘')
+    end
+
+    --[[
+        檢查閃避是否應讓出移動控制，完全保留其他自動化的目標與冷卻。
+        @param Root 目前存活角色的根部。
+        @return true 表示應暫停閃避。
+    ]]
+    local function _YieldDodge(Root)
+        return not _CanMove(Root) or _RegionTravel.IsTransitioning() or _RegionTravel.IsBusy()
+            or _SantaFollow.IsBusy() or _PresentCollector.IsBusy()
+    end
+
+    local SEARCH_RADIUS = 120
+    local SEARCH_RETRY = 4
+    local SEARCH_TIMEOUT = 8
+    local MAX_SURFACES = 192
+    local MAX_CANDIDATES = 3
+    local MAX_PATH_CHECKS = 3
+    local _Search, _Perch
+    local _ScanParams, _SightParams
+    local _FilterMap, _FilterIgnore
+    local _Rejected = setmetatable({},{__mode='k'})
+
+    --[[
+        取得既有目標選取範圍附近的存活怪物，供搜尋與傳送前重新確認。
+        @param Root 目前角色根部。
+        @param Infected 已確認的怪物容器。
+        @return 怪物與目前瞄準部位的列表。
+        @return 最近怪物的外緣距離。
+    ]]
+    local function _GatherThreats(Root,Infected)
+        local Threats,Nearest = {},math.huge
+        for _, Model in ipairs(Infected:GetChildren()) do
+            if valid(Model) then
+                local Part = Model:FindFirstChild('HumanoidRootPart')
+                local Target = (S.Head and Model:FindFirstChild('Head')) or Part
+                if Part and Part:IsA('BasePart') and Target and Target:IsA('BasePart') then
+                    local Distance = (Part.Position-Root.Position).Magnitude
+                    if Distance <= (tonumber(S.Distance) or 1500)+SEARCH_RADIUS then
+                        Threats[#Threats+1] = {Model=Model,Part=Part,Target=Target,HalfHeight=Part.Size.Y*0.5}
+                        Nearest = math.min(Nearest,Distance-math.min(12,math.max(Part.Size.X,Part.Size.Z)*0.5))
+                    end
+                end
+            end
+        end
+        return Threats,Nearest
+    end
+
+    --[[ 取消搜尋並釋放原生 Path；版本物件失效後不得再傳送角色。 ]]
+    local function _CancelSearch()
+        local Search = _Search
+        _Search = nil
+        if not Search then return end
+        if Search.Thread and Search.Thread ~= coroutine.running() and coroutine.status(Search.Thread) ~= 'dead' then
+            pcall(task.cancel,Search.Thread)
+        end
+        if Search.Path then pcall(Search.Path.Destroy,Search.Path); Search.Path = nil end
+    end
+
+    --[[
+        重用場景、站立與射線查詢參數；射線遮擋與 Silent Aim 採用相同排除範圍。
+        @param Root 目前角色根部。
+        @param Infected 已確認的怪物資料夾。
+        @param Map 目前地圖。
+    ]]
+    local function _PrepareQueries(Root,Infected,Map)
+        local Group = Root.CollisionGroup
+        local Ignore = workspace:FindFirstChild('Ignore')
+        if not _RayParams then
+            _RayParams = RaycastParams.new()
+            _RayParams.FilterType, _RayParams.RespectCanCollide = Enum.RaycastFilterType.Exclude,true
+            _OverlapParams = OverlapParams.new()
+            _OverlapParams.FilterType, _OverlapParams.RespectCanCollide = Enum.RaycastFilterType.Exclude,true
+            _OverlapParams.MaxParts = 1
+            _ScanParams = OverlapParams.new()
+            _ScanParams.FilterType, _ScanParams.RespectCanCollide = Enum.RaycastFilterType.Include,true
+            _ScanParams.MaxParts = MAX_SURFACES
+            _SightParams = RaycastParams.new()
+            _SightParams.FilterType = Enum.RaycastFilterType.Exclude
+        end
+        if _FilterCharacter ~= Root.Parent or _FilterInfected ~= Infected or _FilterGroup ~= Group
+            or _FilterMap ~= Map or _FilterIgnore ~= Ignore then
+            _FilterCharacter, _FilterInfected, _FilterGroup = Root.Parent,Infected,Group
+            _FilterMap, _FilterIgnore = Map,Ignore
+            local Filter = {Root.Parent,Infected}
+            _RayParams.FilterDescendantsInstances, _OverlapParams.FilterDescendantsInstances = Filter,Filter
+            _ScanParams.FilterDescendantsInstances = {Map}
+            local SightFilter = {Root.Parent,Infected}
+            if Ignore then SightFilter[#SightFilter+1] = Ignore end
+            _SightParams.FilterDescendantsInstances = SightFilter
+            _RayParams.CollisionGroup, _OverlapParams.CollisionGroup, _ScanParams.CollisionGroup = Group,Group,Group
+        end
+    end
+
+    --[[
+        核對射程並避免把角色放在無法射擊的封閉屋頂；不改動瞄準開關。
+        @param Position 候選角色根部位置。
+        @param Threat 已確認存活的怪物與瞄準部位。
+        @return true 表示位置仍在既有最大距離內，且未開穿牆時射線沒有遮擋。
+    ]]
+    local function _CanShootFrom(Position,Threat)
+        if not Threat.Target.Parent or not valid(Threat.Model) then return false end
+        local Range = tonumber(S.Distance) or 1500
+        local Origin = Position+Vector3.new(0,1.5,0)
+        if (Threat.Target.Position-Position).Magnitude > math.max(0,Range-8) then return false end
+        return S.Wallbang or workspace:Raycast(Origin,Threat.Target.Position-Origin,_SightParams) == nil
+    end
+
+    --[[
+        確認高處與近身怪物有垂直間隔，且仍有可射擊的目標。
+        @param Position 角色根部候選位置。
+        @param Height 角色根部與站立面的距離。
+        @param Threats 本次存活怪物資料。
+        @return true 表示高處與射程條件都通過。
+    ]]
+    local function _AssessPerch(Position,Height,Threats)
+        local bInRange = false
+        local Margin = math.clamp(S.DodgeDistance,14,24)
+        for _, Threat in ipairs(Threats) do
+            if Threat.Part.Parent and valid(Threat.Model) then
+                local Delta = Position-Threat.Part.Position
+                if Delta.X*Delta.X+Delta.Z*Delta.Z < (S.DodgeDistance+20)^2
+                    and Position.Y-Height-Threat.Part.Position.Y-Threat.HalfHeight < Margin then return false end
+                if not bInRange and _CanShootFrom(Position,Threat) then bInRange = true end
+            end
+        end
+        return bInRange
+    end
+
+    --[[
+        只接受仍在本次角色、地圖、任務與設定中的搜尋；其他功能取得移動權就取消。
+        @param Search 本次非同步搜尋。
+        @return true 表示搜尋仍可繼續。
+    ]]
+    local function _StillCurrent(Search)
+        local Root = _GetLiveRoot()
+        return _Search == Search and not _bStopped and alive and S.bAutoDodge and Root == Search.Root
+            and Search.Map == workspace:FindFirstChild('Map') and Search.Step == workspace:GetAttribute('Step')
+            and Search.Range == S.Distance and Search.Wallbang == S.Wallbang and Search.Head == S.Head
+            and os.clock() <= Search.Deadline and (Root.Position-Search.Origin).Magnitude <= 6
+            and not _YieldDodge(Root)
+    end
+
+    --[[
+        確認高處有完整腳下支撐與身體空間，不建立懸空平台或改變角色物理設定。
+        @param Root 正在回合內的角色根部。
+        @param Surface 候選平台表面座標。
+        @param Height 目前角色站立高度。
+        @return 可站立的位置，條件不符時為 nil。
+        @return 實際承載角色的地圖部件，失敗時為 nil。
+    ]]
+    local function _StandingPoint(Root,Surface,Height)
+        local Highest, Support = -math.huge,nil
+        for _, Offset in ipairs(FOOTPRINT) do
+            local Hit = workspace:Raycast(Surface+Offset+Vector3.new(0,4,0),Vector3.new(0,-8,0),_RayParams)
+            if not Hit or Hit.Normal.Y < 0.85 or Hit.Material == Enum.Material.Water
+                or not Hit.Instance:IsA('BasePart') or not Hit.Instance.Anchored
+                or not Hit.Instance:IsDescendantOf(_FilterMap) or math.abs(Hit.Position.Y-Surface.Y) > 1 then return nil end
+            if Hit.Position.Y > Highest then Highest = Hit.Position.Y end
+            Support = Support or Hit.Instance
+        end
+        local Position = Vector3.new(Surface.X,Highest+Height,Surface.Z)
+        local Size = Vector3.new(math.max(2,Root.Size.X)+0.6,Height+2.8,math.max(2,Root.Size.Z)+0.6)
+        local Center = Position+Vector3.new(0,(3.2-Height)*0.5,0)
+        if #workspace:GetPartBoundsInBox(CFrame.new(Center),Size,_OverlapParams) > 0 then return nil end
+        return Position,Support
+    end
+
+    --[[
+        排除門、任務入口及互動物件；只把地圖穩定水平部件作為高處候選。
+        @param Part 空間查詢回傳的部件。
+        @param Map 目前地圖。
+        @return true 表示可評估部件的上表面。
+    ]]
+    local function _StableSurface(Part,Map)
+        if not Part:IsA('BasePart') or not Part.Anchored or not Part.CanCollide or not Part:IsDescendantOf(Map)
+            or Part.Size.X < 4.5 or Part.Size.Z < 4.5 or Part.CFrame.UpVector.Y < 0.95 then return false end
+        local Ancestor = Part
+        while Ancestor and Ancestor ~= Map do
+            if Ancestor.Name == 'Checkpoint Doors' or Ancestor.Name == 'Interact' or Ancestor.Name == 'RunwayLights'
+                or Ancestor:FindFirstChildOfClass('Humanoid') or Ancestor:FindFirstChildOfClass('ProximityPrompt')
+                or Ancestor:FindFirstChildOfClass('ClickDetector') then return false end
+            Ancestor = Ancestor.Parent
+        end
+        return true
+    end
+
+    --[[
+        排序近處怪物，讓可到達性檢查優先涵蓋最接近候選高處的怪物。
+        @param A 第一隻怪物及距離。
+        @param B 第二隻怪物及距離。
+        @return true 表示 A 更接近。
+    ]]
+    local function _Nearer(A,B) return A.Distance < B.Distance end
+
+    --[[
+        使用可跳躍與攀爬的導航代理，拒絕已知可通往高處的路徑。
+        僅把正常完成且狀態為 NoPath 當成沒有找到一般路徑；錯誤與逾時不算安全。
+        @param Search 本次可取消的搜尋。
+        @param Candidate 已確認可站立且仍在射程內的位置。
+        @return true 表示附近代表怪物未找到一般路徑；不代表免疫特殊攻擊。
+    ]]
+    local function _CheckPaths(Search,Candidate)
+        local Nearest = {}
+        for _, Threat in ipairs(Search.Threats) do
+            if Threat.Part.Parent and valid(Threat.Model) then
+                local Distance = (Threat.Part.Position-Candidate.Position).Magnitude
+                if Distance <= SEARCH_RADIUS+40 then Nearest[#Nearest+1] = {Threat=Threat,Distance=Distance} end
+            end
+        end
+        table.sort(Nearest,_Nearer)
+        if #Nearest == 0 then return false end
+        for Index = 1,math.min(MAX_PATH_CHECKS,#Nearest) do
+            if not _StillCurrent(Search) then return false end
+            local Path = game:GetService('PathfindingService'):CreatePath({AgentRadius=1,AgentHeight=4,
+                AgentCanJump=true,AgentCanClimb=true,WaypointSpacing=4})
+            Search.Path = Path
+            local bSuccess = pcall(Path.ComputeAsync,Path,Nearest[Index].Threat.Part.Position,Candidate.Position)
+            if Search.Path ~= Path then return false end
+            local Status = Path.Status
+            Search.Path = nil
+            pcall(Path.Destroy,Path)
+            if not _StillCurrent(Search) or not bSuccess or Status ~= Enum.PathStatus.NoPath then return false end
+        end
+        return true
+    end
+
+    --[[
+        在有界的附近地圖部件中尋找有支撐、在射程內且未找到一般抵達路徑的高處。
+        非同步工作每批讓出執行權，任何階段都不阻塞區域傳送。
+        @param Search 角色、地圖、怪物與截止時間的快照。
+        使用範例：
+        ```lua
+        S.bAutoDodge = true
+        _AutoDodge.Apply()
+        _AutoDodge.Update(0.2) -- 接近怪物時啟動可取消搜尋。
+        ```
+    ]]
+    local function _SearchPerch(Search)
+        local Root,Map = Search.Root,Search.Map
+        local Ground = workspace:Raycast(Root.Position+Vector3.new(0,1,0),Vector3.new(0,-11,0),_RayParams)
+        if not Ground or Ground.Normal.Y < 0.7 or Ground.Material == Enum.Material.Water then return end
+        local Ignore = workspace:FindFirstChild('Ignore')
+        local Sleigh = Ignore and Ignore:FindFirstChild('MissionSleigh')
+        if (Sleigh and Ground.Instance:IsDescendantOf(Sleigh))
+            or (Ground.Instance:IsA('BasePart') and not Ground.Instance.Anchored) then return end
+        local Height = Root.Position.Y-Ground.Position.Y
+        if Height < 1 or Height > 8 then return end
+        local Parts = workspace:GetPartBoundsInRadius(Search.Origin+Vector3.new(0,30,0),SEARCH_RADIUS,_ScanParams)
+        local Raw = {}
+        for Index,Part in ipairs(Parts) do
+            if not _StillCurrent(Search) then return end
+            if _StableSurface(Part,Map) and (_Rejected[Part] or 0) <= os.clock() then
+                local HalfX,HalfZ = Part.Size.X*0.5-1.75,Part.Size.Z*0.5-1.75
+                local Relative = Part.CFrame:PointToObjectSpace(Search.Origin)
+                local X,Z = math.clamp(Relative.X,-HalfX,HalfX),math.clamp(Relative.Z,-HalfZ,HalfZ)
+                local Points = {Vector3.new(X,Part.Size.Y*0.5,Z),Vector3.new(-HalfX,Part.Size.Y*0.5,Z),
+                    Vector3.new(HalfX,Part.Size.Y*0.5,Z),Vector3.new(X,Part.Size.Y*0.5,-HalfZ),Vector3.new(X,Part.Size.Y*0.5,HalfZ)}
+                for _, Point in ipairs(Points) do
+                    local Surface = Part.CFrame:PointToWorldSpace(Point)
+                    local Position = Surface+Vector3.new(0,Height,0)
+                    if (Search.bWasPerched or Surface.Y >= Ground.Position.Y+14)
+                        and (Position-Search.Origin).Magnitude <= SEARCH_RADIUS and _AssessPerch(Position,Height,Search.Threats) then
+                        Raw[#Raw+1] = {Surface=Surface,Score=(Position-Search.Origin).Magnitude}
+                    end
+                end
+            end
+            if Index % 16 == 0 then task.wait() end
+        end
+        --[[
+            優先驗證距離目前角色較近的安全高處，限制導航工作數量。
+            @param A 第一個表面候選。
+            @param B 第二個表面候選。
+            @return true 表示 A 應先檢查。
+        ]]
+        table.sort(Raw,function(A,B) return A.Score < B.Score end)
+        local Checked,Seen,Supports = 0,{},{}
+        for _, Entry in ipairs(Raw) do
+            if not _StillCurrent(Search) or Checked >= MAX_CANDIDATES then return end
+            local Key = string.format('%.0f:%.0f:%.0f',Entry.Surface.X,Entry.Surface.Y,Entry.Surface.Z)
+            if Seen[Key] then continue end
+            Seen[Key] = true
+            local Position,Support = _StandingPoint(Root,Entry.Surface,Height)
+            if not Position or Supports[Support] or (_Rejected[Support] or 0) > os.clock()
+                or not _AssessPerch(Position,Height,Search.Threats) then continue end
+            Supports[Support] = true
+            Checked = Checked+1
+            local Candidate = {Position=Position,Support=Support,Height=Height,Root=Root,Map=Map}
+            if workspace.StreamingEnabled then
+                if type(LP.RequestStreamAroundAsync) ~= 'function' then return end
+                local bLoaded = pcall(LP.RequestStreamAroundAsync,LP,Position,2)
+                if not bLoaded or not _StillCurrent(Search) then return end
+            end
+            if not _CheckPaths(Search,Candidate) then
+                if not _StillCurrent(Search) then return end
+                _Rejected[Support] = os.clock()+20
+                continue
+            end
+            if not _StillCurrent(Search) or not Support:IsDescendantOf(Map) then return end
+            -- 路徑計算可能等待；移動前重新驗證站立面、怪物位置與射程。
+            local Rechecked = _StandingPoint(Root,Entry.Surface,Height)
+            local Infected = infectedFolder()
+            if not Infected then return end
+            local CurrentThreats = _GatherThreats(Root,Infected)
+            if not Rechecked or (Rechecked-Position).Magnitude > 0.5
+                or not _AssessPerch(Position,Height,CurrentThreats) then continue end
+            if not _StillCurrent(Search) then return end
+            Root.CFrame = CFrame.new(Position)*Root.CFrame.Rotation
+            Root.AssemblyLinearVelocity,Root.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+            _Perch = Candidate
+            Search.bMoved = true
+            _SetStatus(_AutoDodge,'自動閃避狀態','已移至射程內高處；附近怪物未找到一般抵達路徑')
+            return
+        end
+    end
+
+    --[[
+        隔離非同步查詢錯誤，不將查詢失敗誤判為怪物無法抵達。
+        @param Search 本次搜尋物件。
+    ]]
+    local function _RunSearch(Search)
+        local bSuccess,Message = pcall(_SearchPerch,Search)
+        if Search.Path then pcall(Search.Path.Destroy,Search.Path); Search.Path = nil end
+        if _Search ~= Search then return end
+        Search.bDone = true
+        if not bSuccess then Search.Error = tostring(Message) end
+    end
+
+    --[[ 清除高處搜尋與舊角色引用，套用有界的怪物觸發距離。 ]]
+    function _AutoDodge.Apply()
+        if _bStopped then S.bAutoDodge = false end
+        _CancelSearch()
+        local Distance = tonumber(S.DodgeDistance) or 18
+        if Distance ~= Distance then Distance = 18 end
+        S.DodgeDistance = math.clamp(Distance,8,40)
+        _DodgeElapsed,_DodgeNextAt,_DodgeObserved,_Perch = 0,0,nil,nil
+        _RayParams,_OverlapParams,_ScanParams,_SightParams = nil,nil,nil,nil
+        _FilterCharacter,_FilterInfected,_FilterGroup,_FilterMap,_FilterIgnore = nil,nil,nil,nil,nil
+        _Rejected = setmetatable({},{__mode='k'})
+        _SetStatus(_AutoDodge,'自動閃避狀態',if S.bAutoDodge then '等待怪物靠近，尋找射程內安全高處' else '已關閉')
+    end
+
+    --[[
+        危險靠近時啟動搜尋；已在高處時持續檢查射程，任務移動隨時優先。
+        @param Now 單調時間，供重試與搜尋逾時判斷使用。
+    ]]
+    local function _Dodge(Now)
+        local Root = _GetLiveRoot()
+        local Map,Step = workspace:FindFirstChild('Map'),workspace:GetAttribute('Step')
+        if not _DodgeObserved or _DodgeObserved.Root ~= Root or _DodgeObserved.Map ~= Map or _DodgeObserved.Step ~= Step then
+            _CancelSearch()
+            _DodgeObserved = {Root=Root,Map=Map,Step=Step}
+            _DodgeNextAt,_Perch = 0,nil
+        end
+        if not Root or not Map then _SetStatus(_AutoDodge,'自動閃避狀態','等待進入回合並存活'); return end
+        if _YieldDodge(Root) then
+            _CancelSearch()
+            _SetStatus(_AutoDodge,'自動閃避狀態','暫停閃避，讓出移動控制'); return
+        end
+        if _Perch and (_Perch.Root ~= Root or not _Perch.Support:IsDescendantOf(Map)
+            or (Root.Position-_Perch.Position).Magnitude > 6) then _Perch = nil end
+        if _Search then
+            if _Search.bDone then
+                local Search = _Search
+                _CancelSearch()
+                _DodgeNextAt = Now+SEARCH_RETRY
+                if not Search.bMoved then
+                    _SetStatus(_AutoDodge,'自動閃避狀態',if Search.Error then '高處檢查未完成，稍後重試'
+                        else '附近沒有可確認且在射程內的安全高處，稍後重試')
+                end
+                return
+            end
+            if not _StillCurrent(_Search) then
+                _CancelSearch()
+                _DodgeNextAt = Now+1
+                _SetStatus(_AutoDodge,'自動閃避狀態','搜尋已取消，等待目前場景穩定')
+            end
+            return
+        end
+        local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
+        if Human.Jump or Human.FloorMaterial == Enum.Material.Air then return end
+        local Infected = infectedFolder()
+        if not Infected then _SetStatus(_AutoDodge,'自動閃避狀態','等待怪物載入'); return end
+        _PrepareQueries(Root,Infected,Map)
+        local Threats,Nearest = _GatherThreats(Root,Infected)
+        if #Threats == 0 then _SetStatus(_AutoDodge,'自動閃避狀態','等待射程內怪物'); return end
+        if _Perch and _AssessPerch(Root.Position,_Perch.Height,Threats) then
+            _SetStatus(_AutoDodge,'自動閃避狀態','維持射程內高處，持續檢查附近怪物'); return
+        end
+        if not _Perch and Nearest >= S.DodgeDistance then
+            _SetStatus(_AutoDodge,'自動閃避狀態','目前保持安全距離'); return
+        end
+        if Now < _DodgeNextAt then return end
+        _Search = {Root=Root,Map=Map,Step=Step,Origin=Root.Position,Threats=Threats,
+            Range=S.Distance,Wallbang=S.Wallbang,Head=S.Head,Deadline=Now+SEARCH_TIMEOUT,bWasPerched=_Perch ~= nil}
+        _Search.Thread = task.defer(_RunSearch,_Search)
+        _SetStatus(_AutoDodge,'自動閃避狀態','正在檢查射程內高處與怪物抵達路徑')
+    end
+
+    --[[
+        單一功能失敗時只停用該開關，不中斷區域傳送或另一個功能。
+        @param Controller 發生錯誤的控制器。
+        @param Key 對應設定旗標。
+        @param Title 顯示的功能名稱。
+        @param Message 原生錯誤內容。
+    ]]
+    local function _Fail(Controller, Key, Title, Message)
+        S[Key] = false
+        Controller.Apply()
+        local Control = Window and Window.Flags and Window.Flags['TWR_'..Key]
+        if Control then pcall(Control.Set, Control, false, true) end
+        _SetStatus(Controller, Title..'狀態', '已停止：'..tostring(Message))
+        if Window and not Window.bDestroyed then pcall(Window.Notify, Window, {Title=Title..'已停止',Content=tostring(Message)}) end
+    end
+
+    --[[
+        獨立推進聖誕老人跟隨，未啟用時不掃描標籤。
+        @param DeltaTime 這次更新經過的秒數。
+    ]]
+    function _SantaFollow.Update(DeltaTime)
+        if _bStopped or not alive or not S.bAutoSanta then return end
+        _SantaElapsed = _SantaElapsed+DeltaTime
+        if _SantaElapsed < UPDATE_SECONDS then return end
+        _SantaElapsed = 0
+        local bSuccess, Message = pcall(_FollowSanta,os.clock())
+        if not bSuccess then _Fail(_SantaFollow,'bAutoSanta','聖誕老人傳送',Message) end
+    end
+
+    --[[
+        固定頻率推進近身閃避，未啟用時不掃描場景或建立查詢參數。
+        @param DeltaTime 這次更新經過的秒數。
+    ]]
+    function _AutoDodge.Update(DeltaTime)
+        if _bStopped or not alive or not S.bAutoDodge then return end
+        _DodgeElapsed = _DodgeElapsed+DeltaTime
+        if _DodgeElapsed < UPDATE_SECONDS then return end
+        _DodgeElapsed = 0
+        local bSuccess, Message = pcall(_Dodge,os.clock())
+        if not bSuccess then _Fail(_AutoDodge,'bAutoDodge','自動閃避',Message) end
+    end
+
+    --[[ 關閉跟隨並釋放 UI 與舊角色引用，不變更區域傳送開關。 ]]
+    function _SantaFollow.Stop()
+        S.bAutoSanta = false
+        _SantaFollow.Apply()
+        _SantaFollow.Paragraph, _SantaFollow._LastStatus = nil, nil
+    end
+
+    --[[ 關閉閃避並釋放查詢參數，不將角色傳回過期的起點。 ]]
+    function _AutoDodge.Stop()
+        S.bAutoDodge = false
+        _AutoDodge.Apply()
+        _AutoDodge.Paragraph, _AutoDodge._LastStatus = nil, nil
+    end
+
+    --[[
+        共用更新只處理這兩項功能；先處理活動定位，再執行優先權較低的閃避。
+        @param DeltaTime 這次 Heartbeat 經過的秒數。
+    ]]
+    local function _OnHeartbeat(DeltaTime)
+        if _bStopped or not alive then return end
+        if Window and Window.bDestroyed then _MovementAutomation.Stop(); return end
+        _SantaFollow.Update(DeltaTime)
+        _AutoDodge.Update(DeltaTime)
+    end
+
+    --[[ 共用一條連線，重複初始化或 Toggle 切換不會增加事件監聽器。 ]]
+    function _MovementAutomation.Bind()
+        if _bStopped or _HeartbeatConnection then return end
+        _HeartbeatConnection = Run.Heartbeat:Connect(_OnHeartbeat)
+        table.insert(connections,_HeartbeatConnection)
+    end
+
+    --[[ 卸載時終止更新並清除兩個控制器；可安全重複呼叫。 ]]
+    function _MovementAutomation.Stop()
+        _bStopped = true
+        if _HeartbeatConnection then _HeartbeatConnection:Disconnect(); _HeartbeatConnection = nil end
+        _SantaFollow.Stop()
+        _AutoDodge.Stop()
+    end
+end
+
+
 local function stop()
     if not alive then return end
+    _MovementAutomation.Stop()
     _FpsBoost.Stop()
     _RegionTravel.Stop()
     _PresentCollector.Stop()
@@ -2707,13 +3284,32 @@ local setupOK, setupError=pcall(function()
     local items=extras:CreateSection({Name='物品與補給',Side='right'})
     toggle(items,'物品 ESP','Items','標示 workspace.Ignore.Items 裡的物品',updateItems)
     toggle(items,'無限能量飲料','Energy','持續設定本機角色 Drinked；效果依遊戲判定',updateEnergy)
-    toggle(items,'自動拾取聖誕禮物','bAutoPresents',
+    local DodgeSection=extras:CreateSection({Name='自動閃避',Side='left'})
+    toggle(DodgeSection,'自動閃避怪物','bAutoDodge',
+        '尋找最大瞄準距離內的安全高處，排除已知可抵達的位置；活動移動優先',_AutoDodge.Apply)
+    --[[
+        調整近身觸發距離並重新開始評估，保留其他自動化的設定。
+        @param Value 安全距離，單位為 studs。
+    ]]
+    DodgeSection:CreateSlider({Name='安全距離',Flag='TWR_DodgeDistance',Range={8,40},Increment=1,
+        CurrentValue=S.DodgeDistance,Suffix=' studs',Callback=function(Value)
+            S.DodgeDistance=Value
+            _AutoDodge.Apply()
+        end})
+    _AutoDodge.Paragraph=DodgeSection:CreateParagraph({Title='自動閃避狀態',Content='已關閉'})
+    local Activities=Window:CreateTab('聖誕活動','grid')
+    local PresentsSection=Activities:CreateSection({Name='禮物拾取',Side='left'})
+    toggle(PresentsSection,'自動拾取聖誕禮物','bAutoPresents',
         '自動 TP 到活動禮物旁；等待伺服器拾取後返回原位置',_PresentCollector.Apply)
-    _PresentCollector.Paragraph=items:CreateParagraph({Title='聖誕禮物拾取狀態',Content='已關閉'})
-    local travel=extras:CreateSection({Name='任務區域',Side='left'})
+    _PresentCollector.Paragraph=PresentsSection:CreateParagraph({Title='聖誕禮物拾取狀態',Content='已關閉'})
+    local travel=Activities:CreateSection({Name='任務區域',Side='right'})
     toggle(travel,'自動進入下一個區域','bAutoRegions',
         '持續前往任務入口或出口；Boss 戰等待過關，最後登乘階段自動傳送到雪橇',_RegionTravel.Apply)
     _RegionTravel.Paragraph=travel:CreateParagraph({Title='自動區域傳送狀態',Content='已關閉'})
+    local SantaSection=Activities:CreateSection({Name='聖誕老人',Side='left'})
+    toggle(SantaSection,'自動傳送到聖誕老人旁邊','bAutoSanta',
+        '最後防守階段持續定位到聖誕老人旁；雪橇開放登乘後停止',_SantaFollow.Apply)
+    _SantaFollow.Paragraph=SantaSection:CreateParagraph({Title='聖誕老人傳送狀態',Content='已關閉'})
     local boss=extras:CreateSection({Name='Butcher BOSS',Side='right'})
     toggle(boss,'跳過 Butcher 出場演出','SkipBossIntro',
         '略過本機鏡頭與操作限制；演出期間能否造成傷害仍由伺服器決定',updateBossIntro)
@@ -2751,6 +3347,8 @@ local setupOK, setupError=pcall(function()
         _FpsBoost.Apply()
         _PresentCollector.Apply()
         _RegionTravel.Apply()
+        _SantaFollow.Apply()
+        _AutoDodge.Apply()
     end
     local configTab=Window:CreateTab('設定','settings')
     local configSection=configTab:CreateSection({Name='設定保存與載入',Side='full'})
@@ -2785,7 +3383,7 @@ local setupOK, setupError=pcall(function()
             Content=success and '已載入並套用保存的設定。' or tostring(message)})
     end})
     applyConfiguration()
-    if alive then _PresentCollector.Bind(); _MouseLock.Bind(); _RegionTravel.Bind() end
+    if alive then _PresentCollector.Bind(); _MouseLock.Bind(); _RegionTravel.Bind(); _MovementAutomation.Bind() end
     if alive and not Window.bDestroyed then Window:Notify({Title='已載入',Content='已套用保存設定；社群階層偵測可在設定分頁切換。'}) end
 end)
 if not setupOK then stop(); error(setupError) end
