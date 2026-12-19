@@ -2587,12 +2587,12 @@ do
         從怪物根部往上量取完整設定高度，超過射程或接近墜落界線時放棄此目標。
         @param Root 本機存活角色根部。
         @param Model 候選怪物。
-        @param Folder 目前 Infected 資料夾。
+        @param Folder 目前 Infected 資料夾；尚未載入時為 nil。
         @return 上方懸浮座標，不符合條件時為 nil。
         @return 怪物根部，不符合條件時為 nil。
     ]]
     local function _HoverGoal(Root,Model,Folder)
-        if not Model or Model.Parent ~= Folder or not valid(Model) then return nil end
+        if not Folder or not Model or Model.Parent ~= Folder or not valid(Model) then return nil end
         local Part = Model:FindFirstChild('HumanoidRootPart')
         local Aim = (S.Head and Model:FindFirstChild('Head')) or Part
         if not Part or not Part:IsA('BasePart') or not Aim or not Aim:IsA('BasePart') then return nil end
@@ -2608,12 +2608,13 @@ do
     --[[
         優先沿用目前怪物或瞄準快取，再選取射程內最近的有效怪物。
         @param Root 本機存活角色根部。
-        @param Folder 目前 Infected 資料夾。
+        @param Folder 目前 Infected 資料夾；尚未載入時為 nil。
         @return 有效的目標模型，找不到時為 nil。
         @return 懸浮座標，找不到時為 nil。
         @return 怪物根部，找不到時為 nil。
     ]]
     local function _ChooseHoverTarget(Root,Folder)
+        if not Folder then return nil end
         local Current = _Hover and _Hover.Target
         local Position,Part = _HoverGoal(Root,Current,Folder)
         if Position then return Current,Position,Part end
@@ -2717,8 +2718,9 @@ do
     _ReleaseDodge = _ReleaseHover
 
     --[[
-        物理模擬前更新單一目標上方座標與角色碰撞；Humanoid 物理被接管時停止並還原。
-        高度變更以一次定位套用，避免中途座標被位置所有權檢查誤判為外部傳送。
+        物理模擬前追蹤目標與角色碰撞；目標死亡或移除時直接改選，不解除懸浮。
+        暫無有效目標時保持最後的空中位置，每 0.2 秒重試選取；Humanoid 物理被接管時仍停止並還原。
+        切換目標及高度變更以一次定位套用，避免中途座標被位置所有權檢查誤判為外部傳送。
         @param Hover 正在執行的懸浮狀態。
         使用範例：
         ```lua
@@ -2737,9 +2739,23 @@ do
         if Root.Parent:FindFirstChildOfClass('Humanoid') ~= Hover.Humanoid then _ReleaseHover(false); return end
         assert(Hover.Humanoid.EvaluateStateMachine == false,'Humanoid 物理控制已變更，已停止懸浮')
         if not _OwnHoverPosition(Hover,Root) then _ReleaseHover(false); return end
+        if not Hover.Align.Parent or not Hover.Attachment.Parent then _ReleaseHover(true); return end
         local Folder = infectedFolder()
+        if Folder ~= Hover.Folder then
+            Hover.RayParams.FilterDescendantsInstances = if Folder then {Root.Parent,Folder} else {Root.Parent}
+            Hover.Folder = Folder
+        end
         local Position,Part = _HoverGoal(Root,Hover.Target,Folder)
-        if not Position or not Hover.Align.Parent or not Hover.Attachment.Parent then _ReleaseHover(true); return end
+        local bTargetChanged = false
+        if not Position then
+            local Now = os.clock()
+            if Hover.Target ~= nil or Now >= Hover.NextTargetAt then
+                Hover.Target,Position,Part = _ChooseHoverTarget(Root,Folder)
+                Hover.NextTargetAt = Now+UPDATE_SECONDS
+                bTargetChanged = Hover.Target ~= nil
+            end
+            Position = Position or Hover.Probe+Vector3.new(0,S.DodgeDistance,0)
+        end
         for Body,Record in pairs(Hover.Parts) do
             if not Body:IsDescendantOf(Root.Parent) then
                 if Body.CanCollide == false then pcall(_WriteHover,Body,'CanCollide',Record.Before) end
@@ -2751,9 +2767,10 @@ do
             end
             if _Hover ~= Hover then return end
         end
-        Hover.PreviousPosition,Hover.LastPosition,Hover.Probe = Hover.LastPosition,Position,Part.Position
+        Hover.PreviousPosition,Hover.LastPosition = Hover.LastPosition,Position
+        if Part then Hover.Probe = Part.Position end
         Hover.Align.Position = Position
-        if Hover.Height ~= S.DodgeDistance then
+        if bTargetChanged or Hover.Height ~= S.DodgeDistance then
             Root.CFrame = CFrame.new(Position)*Root.CFrame.Rotation
             if _Hover ~= Hover then return end
             Hover.PreviousPosition,Hover.Height = Position,S.DodgeDistance
@@ -2787,7 +2804,8 @@ do
         if Height < 1 or Height > 8 then return false end
         local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
         assert(Human and type(Human.EvaluateStateMachine) == 'boolean','目前無法接管 Humanoid 地面物理控制')
-        local Hover = {Root=Root,Target=Model,Map=workspace:FindFirstChild('Map'),Step=workspace:GetAttribute('Step'),
+        local Hover = {Root=Root,Target=Model,Folder=Folder,NextTargetAt=0,
+            Map=workspace:FindFirstChild('Map'),Step=workspace:GetAttribute('Step'),
             Origin=Root.CFrame,LastPosition=Root.Position,PreviousPosition=Root.Position,Probe=Part.Position,
             StandHeight=Height,Height=S.DodgeDistance,RayParams=Params,Parts={},PartCount=0,
             Humanoid=Human,bEvaluateStateMachine=Human.EvaluateStateMachine}
@@ -2860,7 +2878,7 @@ do
     end
 
     --[[
-        固定頻率選取怪物；懸浮期間不再執行高處搜尋、場景遍歷或尋路。
+        固定頻率處理初次選取與狀態；懸浮期間由物理回呼接續目標，不重建約束。
         @param Now 單調時間，供解除後的短暫交接冷卻使用。
     ]]
     local function _Dodge(Now)
@@ -2875,7 +2893,9 @@ do
             _SetStatus(_AutoDodge,'自動閃避狀態','暫停懸浮，讓出活動移動控制'); return
         end
         if _Hover then
-            if (Root.Position-_Hover.LastPosition).Magnitude > 2 then
+            if not _Hover.Target then
+                _SetStatus(_AutoDodge,'自動閃避狀態','暫無有效怪物，保持空中懸浮，等待下一隻')
+            elseif (Root.Position-_Hover.LastPosition).Magnitude > 2 then
                 _SetStatus(_AutoDodge,'自動閃避狀態','正在定位至設定高度，等待位置穩定')
             else
                 _SetStatus(_AutoDodge,'自動閃避狀態',string.format('已在目標上方 %d studs 懸浮，持續跟隨',S.DodgeDistance))
@@ -3239,7 +3259,7 @@ local setupOK, setupError=pcall(function()
     toggle(items,'無限能量飲料','Energy','持續設定本機角色 Drinked；效果依遊戲判定',updateEnergy)
     local DodgeSection=extras:CreateSection({Name='自動閃避',Side='left'})
     toggle(DodgeSection,'自動閃避怪物','bAutoDodge',
-        '持續懸浮在射程內目標怪物上方；活動移動優先',_AutoDodge.Apply)
+        '怪物死亡後直接切換；無有效目標時保持懸浮，活動移動優先',_AutoDodge.Apply)
     --[[
         調整相對怪物根部的上方高度，下一次物理更新直接套用，不返回地面重啟懸浮。
         @param Value 怪物上方高度，範圍 40–500 studs；沿用原設定旗標。
