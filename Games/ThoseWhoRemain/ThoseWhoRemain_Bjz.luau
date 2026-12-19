@@ -55,6 +55,9 @@ S.bElfKingTeleport = false
 S.ElfKingDirection = '前'
 S.ElfKingRightDistance = 100
 S.bFinalAreaTeleport = false
+S.FinalAreaStep1Direction = '前'
+S.FinalAreaStep2Direction = '上'
+S.FinalAreaStep3Direction = '後'
 S.FinalAreaForwardDistance = 50
 S.FinalAreaUpDistance = 75
 S.FinalAreaBackDistance = 50
@@ -2465,7 +2468,7 @@ end
 
 --[[
     Elf King 重生傳送、最後區域重生傳送與聖誕老人跟隨皆為獨立開關；固定位置優先。
-    Elf King 可選前後左右並固定位置；最後區域依重生朝向依序往前、往上、往後。
+    Elf King 可選前後左右並固定位置；最後區域的三步方向各自可選，預設前、上、後。
     各段直接傳送，完成後保持固定位置；只在新角色、新地圖或重新套用設定時重啟。
     沿用既有 AlignPosition、PreSimulation 與可還原的 Humanoid／角色碰撞控制。
     2026-12-19：沿用本次已查證的 sUNC／Pesde 選型，不新增 Executor API 或通用控制器。
@@ -2678,35 +2681,48 @@ do
     end
 
     --[[
-        以重生朝向計算各段目標；Elf King 使用選定水平方向，最後區域依序前、上、後。
+        將選定方向轉為重生座標的世界單位向量；上下使用世界垂直軸。
+        @param Frame 重生時的位置與朝向，後續各步共用此基準。
+        @param Direction 前、後、左、右、上、下其中一項。
+        @return 單位方向向量；無效方向或無法取得水平朝向時拋出錯誤。
+    ]]
+    local function _DirectionVector(Frame, Direction)
+        if Direction == '上' then return Vector3.new(0, 1, 0) end
+        if Direction == '下' then return Vector3.new(0, -1, 0) end
+        local Axis
+        if Direction == '前' then Axis = Frame.LookVector
+        elseif Direction == '後' then Axis = -Frame.LookVector
+        elseif Direction == '左' then Axis = -Frame.RightVector
+        elseif Direction == '右' then Axis = Frame.RightVector
+        else error('不支援的傳送方向：'..tostring(Direction)) end
+        local Horizontal = Vector3.new(Axis.X, 0, Axis.Z)
+        assert(Horizontal.Magnitude > 0.001, '無法取得重生時的水平方向')
+        return Horizontal.Unit
+    end
+
+    --[[
+        以重生基準計算傳送目標；最後區域每步由前一步落點接續，方向各自可選。
         @param Spawn 已記錄的重生落點與朝向。
         @param Controller 目前取得固定位置的活動控制器。
-        @return 第一段直接傳送的 CFrame。
-        @return 第二段目標；Elf King 與第一段相同，不另外執行。
-        @return 最後固定位置；所有座標皆從原始重生基準計算。
+        @return 第一步直接傳送的 CFrame。
+        @return 第二步目標；Elf King 與第一步相同，不另外執行。
+        @return 第三步完成後的固定位置；不使用已移動的角色位置累加。
         使用範例：
         ```lua
-        -- 前提：Spawn 為目前回合已記錄的重生點，三段距離已套用。
-        local Ahead, Above, Destination = _Destinations(Spawn, _FinalAreaTeleport)
-        -- 依序傳送至 Ahead、Above、Destination，最後才保持 Destination。
+        -- 前提：Spawn 為已記錄的重生點，三步方向與距離已套用。
+        local First, Second, Destination = _Destinations(Spawn, _FinalAreaTeleport)
+        -- 依序傳送至 First、Second、Destination，完成後保持固定位置。
         ```
     ]]
     local function _Destinations(Spawn, Controller)
-        local Direction = Spawn.Frame.LookVector
         if Controller == _ElfKingTeleport then
-            if S.ElfKingDirection == '後' then Direction = -Direction
-            elseif S.ElfKingDirection == '左' then Direction = -Spawn.Frame.RightVector
-            elseif S.ElfKingDirection == '右' then Direction = Spawn.Frame.RightVector end
-        end
-        local Horizontal = Vector3.new(Direction.X, 0, Direction.Z)
-        assert(Horizontal.Magnitude > 0.001, '無法取得重生時的水平方向')
-        if Controller == _ElfKingTeleport then
-            local Destination = Spawn.Frame+Horizontal.Unit*S.ElfKingRightDistance
+            local Destination = Spawn.Frame+_DirectionVector(Spawn.Frame, S.ElfKingDirection)*S.ElfKingRightDistance
             return Destination, Destination, Destination
         end
-        local Ahead = Spawn.Frame+Horizontal.Unit*S.FinalAreaForwardDistance
-        local Above = Ahead+Vector3.new(0, S.FinalAreaUpDistance, 0)
-        return Ahead, Above, Above-Horizontal.Unit*S.FinalAreaBackDistance
+        local First = Spawn.Frame+_DirectionVector(Spawn.Frame, S.FinalAreaStep1Direction)*S.FinalAreaForwardDistance
+        local Second = First+_DirectionVector(Spawn.Frame, S.FinalAreaStep2Direction)*S.FinalAreaUpDistance
+        local Destination = Second+_DirectionVector(Spawn.Frame, S.FinalAreaStep3Direction)*S.FinalAreaBackDistance
+        return First, Second, Destination
     end
 
     --[[
@@ -2723,15 +2739,15 @@ do
     end
 
     --[[
-        最後區域每次模擬前只執行下一段傳送，確保前、上、後順序；完成後保持位置。
+        最後區域每次模擬前只執行下一步，確保第 1、2、3 步順序；完成後保持位置。
         Elf King 的目標不追蹤怪物；受推動而明顯偏離時直接回到固定目標。
         重生、階段交接與其他活動取得控制時釋放；最後區域保留既有外部傳送讓位行為。
         @param Hold 本次固定位置狀態。
         使用範例：
         ```lua
-        -- 前提：最後區域 Hold 已完成第一段往前傳送。
-        _HoldPhysics(Hold) -- 只往上移，Phase 變為 2。
-        _HoldPhysics(Hold) -- 下一次模擬前才往後移，Phase 變為 3。
+        -- 前提：最後區域 Hold 已完成第 1 步傳送。
+        _HoldPhysics(Hold) -- 只執行第 2 步，Phase 變為 2。
+        _HoldPhysics(Hold) -- 下一次模擬前才執行第 3 步，Phase 變為 3。
         ```
     ]]
     local function _HoldPhysics(Hold)
@@ -2755,7 +2771,7 @@ do
         end
         local Frame
         if Hold.Phase == 1 then
-            Frame, Hold.Phase = Hold.Above, 2
+            Frame, Hold.Phase = Hold.Second, 2
         elseif Hold.Phase == 2 then
             Frame, Hold.Phase = Hold.Destination, 3
         elseif Hold.Controller == _ElfKingTeleport and not bOwnPosition then
@@ -2779,7 +2795,7 @@ do
         ```lua
         -- 前提：Spawn 為目前最後防守區的穩定重生落點，距離已經套用。
         if _StartHold(Spawn, _FinalAreaTeleport) then
-            -- 此時只完成往前；後續兩次 PreSimulation 分別往上、往後。
+            -- 此時只完成第 1 步；後續兩次 PreSimulation 分別執行第 2、3 步。
         end
         ```
     ]]
@@ -2789,9 +2805,9 @@ do
         local Human = Root.Parent:FindFirstChildOfClass('Humanoid')
         assert(Human and type(Human.EvaluateStateMachine) == 'boolean', '目前無法接管 Humanoid 地面物理控制')
         local bElfKing = Controller == _ElfKingTeleport
-        local Ahead, Above, Destination = _Destinations(Spawn, Controller)
+        local First, Second, Destination = _Destinations(Spawn, Controller)
         local Hold = {Controller=Controller, Step=workspace:GetAttribute('Step'), Root=Root, Map=Spawn.Map,
-            Origin=Spawn.Frame, Above=Above, Destination=Destination, Phase=0,
+            Origin=Spawn.Frame, Second=Second, Destination=Destination, Phase=0,
             LastPosition=Root.Position, PreviousPosition=Root.Position, Parts={}, PartCount=0,
             Humanoid=Human, bEvaluateStateMachine=Human.EvaluateStateMachine}
         _Hold = Hold
@@ -2809,7 +2825,7 @@ do
         Hold.Align.ApplyAtCenterOfMass = true
         Hold.Align.ReactionForceEnabled = false
         Hold.Align.RigidityEnabled = true
-        Hold.Align.Position = Ahead.Position
+        Hold.Align.Position = First.Position
         for _, Part in ipairs(Root.Parent:GetDescendants()) do
             _TrackCollision(Hold, Part)
             if _Hold ~= Hold then return false end
@@ -2832,8 +2848,8 @@ do
             _ReleaseHold(false)
             return false
         end
-        Hold.PreviousPosition, Hold.LastPosition = Root.Position, Ahead.Position
-        Root.CFrame = Ahead
+        Hold.PreviousPosition, Hold.LastPosition = Root.Position, First.Position
+        Root.CFrame = First
         if _Hold ~= Hold then return false end
         Root.AssemblyLinearVelocity, Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
         Hold.Align.Enabled = true
@@ -2949,7 +2965,7 @@ do
     end
 
     --[[
-        同步獨立開關與三段距離；重設設定沿用原始重生基準，不從空中位置繼續偏移。
+        同步獨立開關與三步方向、距離；重新套用時沿用原始重生基準，不累加角色目前位置。
         停用時釋放並在仍持有位置的情況下返回基準；舊閃避旗標不會啟用本功能。
     ]]
     function _FinalAreaTeleport.Apply()
@@ -2958,6 +2974,11 @@ do
         S.FinalAreaForwardDistance = _Distance(S.FinalAreaForwardDistance, 50)
         S.FinalAreaUpDistance = _Distance(S.FinalAreaUpDistance, 75)
         S.FinalAreaBackDistance = _Distance(S.FinalAreaBackDistance, 50)
+        -- 舊設定沒有方向欄位時，各步沿用原本的前、上、後；已保存的新方向優先。
+        local Options = {'前','後','左','右','上','下'}
+        for Key, DefaultDirection in pairs({FinalAreaStep1Direction='前',FinalAreaStep2Direction='上',FinalAreaStep3Direction='後'}) do
+            if type(S[Key]) ~= 'string' or not table.find(Options, S[Key]) then S[Key] = DefaultDirection end
+        end
         if not _IsFinalAreaHoldRequested() then
             _FinalSpawn = nil
         elseif _FinalSpawn then
@@ -3012,9 +3033,13 @@ do
             if not _StartHold(_FinalSpawn, _FinalAreaTeleport) then return end
         end
         local Message = if not _Hold then '已讓出移動控制；等待下次重生或重新套用開關'
-            elseif _Hold.Phase == 1 then string.format('已往前 %d studs，接著往上傳送', S.FinalAreaForwardDistance)
-            elseif _Hold.Phase == 2 then string.format('已往上 %d studs，接著往後傳送 %d studs', S.FinalAreaUpDistance, S.FinalAreaBackDistance)
-            else string.format('已依序往前 %d、往上 %d、往後 %d studs，保持固定位置', S.FinalAreaForwardDistance, S.FinalAreaUpDistance, S.FinalAreaBackDistance)
+            elseif _Hold.Phase == 1 then string.format('第 1 步完成：往%s %d studs；接著第 2 步往%s',
+                S.FinalAreaStep1Direction, S.FinalAreaForwardDistance, S.FinalAreaStep2Direction)
+            elseif _Hold.Phase == 2 then string.format('第 2 步完成：往%s %d studs；接著第 3 步往%s',
+                S.FinalAreaStep2Direction, S.FinalAreaUpDistance, S.FinalAreaStep3Direction)
+            else string.format('已依序往%s %d、往%s %d、往%s %d studs，保持固定位置',
+                S.FinalAreaStep1Direction, S.FinalAreaForwardDistance, S.FinalAreaStep2Direction, S.FinalAreaUpDistance,
+                S.FinalAreaStep3Direction, S.FinalAreaBackDistance)
         _SetStatus(_FinalAreaTeleport, '最後區域重生傳送狀態', Message)
     end
 
@@ -3423,34 +3448,32 @@ local setupOK, setupError=pcall(function()
     _ElfKingTeleport.Paragraph=ElfKingSection:CreateParagraph({Title='Elf King 重生傳送狀態',Content='已關閉'})
     local FinalAreaSection=Activities:CreateSection({Name='最後區域重生傳送',Side='right'})
     toggle(FinalAreaSection,'最後區域重生傳送','bFinalAreaTeleport',
-        '最後防守進入／重生後，依序往前、往上、往後傳送並固定位置',_FinalAreaTeleport.Apply)
-    --[[
-        調整第一段水平前進距離，沿用已記錄的重生位置與朝向。
-        @param Value 第一段往前距離，範圍 0–1000 studs。
-    ]]
-    FinalAreaSection:CreateSlider({Name='先往前傳送距離',Flag='TWR_FinalAreaForwardDistance',Range={0,1000},Increment=1,
-        CurrentValue=S.FinalAreaForwardDistance,Suffix=' studs',Callback=function(Value)
-            S.FinalAreaForwardDistance=Value
-            _FinalAreaTeleport.Apply()
-        end})
-    --[[
-        調整第二段垂直上移距離；仍先完成第一段水平傳送。
-        @param Value 第二段往上距離，範圍 0–1000 studs。
-    ]]
-    FinalAreaSection:CreateSlider({Name='再往上傳送距離',Flag='TWR_FinalAreaUpDistance',Range={0,1000},Increment=1,
-        CurrentValue=S.FinalAreaUpDistance,Suffix=' studs',Callback=function(Value)
-            S.FinalAreaUpDistance=Value
-            _FinalAreaTeleport.Apply()
-        end})
-    --[[
-        調整第三段相對重生朝向的往後距離，等上移完成才執行。
-        @param Value 第三段往後距離，範圍 0–1000 studs，預設 50。
-    ]]
-    FinalAreaSection:CreateSlider({Name='最後往後傳送距離',Flag='TWR_FinalAreaBackDistance',Range={0,1000},Increment=1,
-        CurrentValue=S.FinalAreaBackDistance,Suffix=' studs',Callback=function(Value)
-            S.FinalAreaBackDistance=Value
-            _FinalAreaTeleport.Apply()
-        end})
+        '進入／重生後依序執行三步，再固定位置；每步方向與距離皆可調整',_FinalAreaTeleport.Apply)
+    -- 保留原距離旗標，對應第 1、2、3 步；新增方向欄位不改動舊距離設定。
+    for Index, Step in ipairs({
+        {DirectionKey='FinalAreaStep1Direction',DistanceKey='FinalAreaForwardDistance'},
+        {DirectionKey='FinalAreaStep2Direction',DistanceKey='FinalAreaUpDistance'},
+        {DirectionKey='FinalAreaStep3Direction',DistanceKey='FinalAreaBackDistance'},
+    }) do
+        --[[
+            只更新這一步的方向，重新套用時沿用原始重生位置與朝向。
+            @param Value 前、後、左、右、上、下其中一項。
+        ]]
+        FinalAreaSection:CreateDropdown({Name='第 '..Index..' 步方向',Flag='TWR_'..Step.DirectionKey,
+            Options={'前','後','左','右','上','下'},CurrentOption=S[Step.DirectionKey],Callback=function(Value)
+                S[Step.DirectionKey]=Value
+                _FinalAreaTeleport.Apply()
+            end})
+        --[[
+            只更新這一步的距離，保留三步的執行順序與各自方向。
+            @param Value 此步傳送距離，範圍 0–1000 studs。
+        ]]
+        FinalAreaSection:CreateSlider({Name='第 '..Index..' 步距離',Flag='TWR_'..Step.DistanceKey,
+            Range={0,1000},Increment=1,CurrentValue=S[Step.DistanceKey],Suffix=' studs',Callback=function(Value)
+                S[Step.DistanceKey]=Value
+                _FinalAreaTeleport.Apply()
+            end})
+    end
     _FinalAreaTeleport.Paragraph=FinalAreaSection:CreateParagraph({Title='最後區域重生傳送狀態',Content='已關閉'})
     local boss=extras:CreateSection({Name='Butcher BOSS',Side='right'})
     toggle(boss,'跳過 Butcher 出場演出','SkipBossIntro',
