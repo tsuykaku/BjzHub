@@ -52,7 +52,7 @@ local S = {Ammo=false, Recoil=false, Auto=false, Silent=false, ESP=false,
     Items=false, Energy=false, FireRate=false, FireRateMultiplier=1, Wallbang=false, AutoAttack=false, Aim360=false, SkipBossIntro=false, FastBurst=false, ExtraShots=2, Disable3D=false, AdminGuard=true, bAutoPresents=false, bAutoRegions=false}
 S.bFpsBoost = false
 S.bAutoDodge = false
-S.DodgeDistance = 20
+S.DodgeDistance = 40
 S.bAutoSanta = false
 local alive, connections, originals, saved, ammoRows = true, {}, {}, {}, {}
 local Window
@@ -2441,8 +2441,8 @@ end
 
 
 --[[
-    聖誕老人跟隨與目標下方懸浮各自持有開關，活動移動永遠優先。
-    以怪物腳下地板計算深度；懸浮期間暫停 Humanoid 物理，解除時還原。
+    聖誕老人跟隨與目標上方懸浮各自持有開關，活動移動永遠優先。
+    以怪物根部往上計算高度，預設 40、可調至 500 studs；暫停 Humanoid 物理後懸浮，解除時還原。
     沿用原生 AlignPosition 與 PreSimulation，不固定 Anchored、不修改地圖或怪物碰撞。
     2026-12-19：sUNC 未列 noclip／teleport API；Pesde 搜尋 noclip／character controller
     未找到適合既有 Humanoid 的方案，rewind 僅適用自訂模擬，因此修正現有適配層。
@@ -2568,7 +2568,8 @@ do
             or _SantaFollow.IsBusy() or _PresentCollector.IsBusy()
     end
 
-    local MIN_GAP = 20
+    local MIN_GAP = 40
+    local MAX_GAP = 500
     local FALL_MARGIN = 30
     local MAX_CHARACTER_PARTS = 128
     local _Hover
@@ -2583,11 +2584,11 @@ do
     local function _WriteHover(Object,Key,Value) Object[Key] = Value end
 
     --[[
-        從怪物腳下的可碰撞地板量取完整深度，射程或墜落界線不足時放棄此目標。
+        從怪物根部往上量取完整設定高度，超過射程或接近墜落界線時放棄此目標。
         @param Root 本機存活角色根部。
         @param Model 候選怪物。
         @param Folder 目前 Infected 資料夾。
-        @return 下方懸浮座標，不符合條件時為 nil。
+        @return 上方懸浮座標，不符合條件時為 nil。
         @return 怪物根部，不符合條件時為 nil。
     ]]
     local function _HoverGoal(Root,Model,Folder)
@@ -2597,17 +2598,9 @@ do
         if not Part or not Part:IsA('BasePart') or not Aim or not Aim:IsA('BasePart') then return nil end
         local Range = tonumber(S.Distance) or 1500
         if Range ~= Range or Range < MIN_GAP+8 or (Aim.Position-Root.Position).Magnitude > Range then return nil end
-        local Params = _Hover and _Hover.Root == Root and _Hover.RayParams
-        if not Params then
-            Params = RaycastParams.new()
-            Params.FilterType,Params.RespectCanCollide = Enum.RaycastFilterType.Exclude,true
-            Params.FilterDescendantsInstances = {Root.Parent,Folder}
-        end
-        local Ground = workspace:Raycast(Part.Position+Vector3.new(0,2,0),Vector3.new(0,-24,0),Params)
-        if not Ground or Ground.Normal.Y < 0.7 or Ground.Material == Enum.Material.Water then return nil end
         local FallY = workspace.FallenPartsDestroyHeight
         if type(FallY) ~= 'number' or FallY ~= FallY then return nil end
-        local Position = Vector3.new(Part.Position.X,Ground.Position.Y-S.DodgeDistance,Part.Position.Z)
+        local Position = Part.Position+Vector3.new(0,S.DodgeDistance,0)
         if Position.Y < FallY+FALL_MARGIN or (Aim.Position-Position).Magnitude > Range-8 then return nil end
         return Position,Part
     end
@@ -2676,7 +2669,7 @@ do
     end
 
     --[[
-        接受最近兩次下達的目標位置，不把被地面頂回的位置持續視為本功能所有。
+        只接受最近兩次下達的懸浮目標，其他功能傳送後讓出位置控制。
         @param Hover 本次懸浮狀態。
         @param Root 要判斷位置所有權的角色根部。
         @return true 表示角色仍位於本功能持有的位置附近。
@@ -2724,8 +2717,15 @@ do
     _ReleaseDodge = _ReleaseHover
 
     --[[
-        物理模擬前更新單一目標腳下地板與角色碰撞；Humanoid 物理被接管時停止並還原。
+        物理模擬前更新單一目標上方座標與角色碰撞；Humanoid 物理被接管時停止並還原。
+        高度變更以一次定位套用，避免中途座標被位置所有權檢查誤判為外部傳送。
         @param Hover 正在執行的懸浮狀態。
+        使用範例：
+        ```lua
+        -- 前提：Hover 為正在執行的懸浮狀態，角色與目標仍有效。
+        S.DodgeDistance = 120
+        _HoverPhysics(Hover) -- 沿用同一位置約束，定位至怪物上方 120 studs。
+        ```
     ]]
     local function _HoverPhysics(Hover)
         if _Hover ~= Hover then return end
@@ -2753,13 +2753,19 @@ do
         end
         Hover.PreviousPosition,Hover.LastPosition,Hover.Probe = Hover.LastPosition,Position,Part.Position
         Hover.Align.Position = Position
+        if Hover.Height ~= S.DodgeDistance then
+            Root.CFrame = CFrame.new(Position)*Root.CFrame.Rotation
+            if _Hover ~= Hover then return end
+            Hover.PreviousPosition,Hover.Height = Position,S.DodgeDistance
+            Root.AssemblyLinearVelocity,Root.AssemblyAngularVelocity = Vector3.zero,Vector3.zero
+        end
     end
 
     --[[
-        暫停 Humanoid 的地面偵測及碰撞重設後穿越地板，再建立可完整釋放的位置約束與事件。
+        暫停 Humanoid 物理後定位至怪物上方，建立可完整釋放的位置約束與事件。
         @param Root 本機角色根部。
         @param Model 要跟隨的怪物。
-        @param Position 怪物腳下地板再往下指定深度的有效座標。
+        @param Position 怪物根部往上指定高度的有效座標。
         @param Part 怪物根部。
         @param Folder 目前 Infected 容器。
         @return true 表示已開始懸浮；false 表示初始化已取消或沒有可返回的地面。
@@ -2783,7 +2789,7 @@ do
         assert(Human and type(Human.EvaluateStateMachine) == 'boolean','目前無法接管 Humanoid 地面物理控制')
         local Hover = {Root=Root,Target=Model,Map=workspace:FindFirstChild('Map'),Step=workspace:GetAttribute('Step'),
             Origin=Root.CFrame,LastPosition=Root.Position,PreviousPosition=Root.Position,Probe=Part.Position,
-            StandHeight=Height,RayParams=Params,Parts={},PartCount=0,
+            StandHeight=Height,Height=S.DodgeDistance,RayParams=Params,Parts={},PartCount=0,
             Humanoid=Human,bEvaluateStateMachine=Human.EvaluateStateMachine}
         _Hover = Hover
         -- 只關閉 CanCollide 不會停用 Humanoid 的地面支撐力與碰撞重設。
@@ -2839,15 +2845,18 @@ do
         return true
     end
 
-    --[[ 驗證地板下方距離，沿用原旗標與 20–40 數值；深度改以地板表面計算。 ]]
+    --[[
+        沿用 TWR_DodgeDistance 旗標，數值改為怪物上方高度；舊值低於 40 提高至 40，上限 500 studs。
+        已保存的合法高度優先於預設值，重新套用開關時先釋放舊懸浮。
+    ]]
     function _AutoDodge.Apply()
         if _bStopped then S.bAutoDodge = false end
         _ReleaseHover(true)
         local Distance = tonumber(S.DodgeDistance) or MIN_GAP
         if Distance ~= Distance then Distance = MIN_GAP end
-        S.DodgeDistance = math.clamp(Distance,MIN_GAP,40)
+        S.DodgeDistance = math.clamp(Distance,MIN_GAP,MAX_GAP)
         _DodgeElapsed,_DodgeNextAt,_HoverError = 0,0,nil
-        _SetStatus(_AutoDodge,'自動閃避狀態',if S.bAutoDodge then '等待射程內怪物，準備進入地板下方' else '已關閉')
+        _SetStatus(_AutoDodge,'自動閃避狀態',if S.bAutoDodge then '等待射程內怪物，準備在目標上方懸浮' else '已關閉')
     end
 
     --[[
@@ -2867,10 +2876,9 @@ do
         end
         if _Hover then
             if (Root.Position-_Hover.LastPosition).Magnitude > 2 then
-                _SetStatus(_AutoDodge,'自動閃避狀態','正在下潛至設定深度，等待位置穩定')
+                _SetStatus(_AutoDodge,'自動閃避狀態','正在定位至設定高度，等待位置穩定')
             else
-                _SetStatus(_AutoDodge,'自動閃避狀態',string.format('已在地板下方 %d studs 懸浮，持續跟隨%s',
-                    S.DodgeDistance,if S.Wallbang then '' else '；地下射擊請搭配子彈穿牆'))
+                _SetStatus(_AutoDodge,'自動閃避狀態',string.format('已在目標上方 %d studs 懸浮，持續跟隨',S.DodgeDistance))
             end
             return
         end
@@ -2880,9 +2888,9 @@ do
         local Folder = infectedFolder()
         if not Folder then _SetStatus(_AutoDodge,'自動閃避狀態','等待怪物載入'); return end
         local Model,Position,Part = _ChooseHoverTarget(Root,Folder)
-        if not Model then _SetStatus(_AutoDodge,'自動閃避狀態','等待有地板且可在射程及墜落界線內維持完整深度的怪物'); return end
+        if not Model then _SetStatus(_AutoDodge,'自動閃避狀態','等待可在瞄準射程內維持設定高度的怪物'); return end
         if _StartHover(Root,Model,Position,Part,Folder) then
-            _SetStatus(_AutoDodge,'自動閃避狀態','正在進入地板下方，等待物理更新確認深度')
+            _SetStatus(_AutoDodge,'自動閃避狀態','正在移至目標上方，等待物理更新確認高度')
         else
             _SetStatus(_AutoDodge,'自動閃避狀態','等待可確認且能返回的地面位置')
         end
@@ -3231,15 +3239,14 @@ local setupOK, setupError=pcall(function()
     toggle(items,'無限能量飲料','Energy','持續設定本機角色 Drinked；效果依遊戲判定',updateEnergy)
     local DodgeSection=extras:CreateSection({Name='自動閃避',Side='left'})
     toggle(DodgeSection,'自動閃避怪物','bAutoDodge',
-        '依怪物腳下地板下潛並持續跟隨；活動移動優先，地下射擊請搭配子彈穿牆',_AutoDodge.Apply)
+        '持續懸浮在射程內目標怪物上方；活動移動優先',_AutoDodge.Apply)
     --[[
-        調整相對地板表面的下潛深度，保留原設定旗標與其他自動化設定。
-        @param Value 地板下方距離，單位為 studs。
+        調整相對怪物根部的上方高度，下一次物理更新直接套用，不返回地面重啟懸浮。
+        @param Value 怪物上方高度，範圍 40–500 studs；沿用原設定旗標。
     ]]
-    DodgeSection:CreateSlider({Name='地板下方距離',Flag='TWR_DodgeDistance',Range={20,40},Increment=1,
+    DodgeSection:CreateSlider({Name='上方懸浮高度',Flag='TWR_DodgeDistance',Range={40,500},Increment=1,
         CurrentValue=S.DodgeDistance,Suffix=' studs',Callback=function(Value)
             S.DodgeDistance=Value
-            _AutoDodge.Apply()
         end})
     _AutoDodge.Paragraph=DodgeSection:CreateParagraph({Title='自動閃避狀態',Content='已關閉'})
     local Activities=Window:CreateTab('聖誕活動','grid')
