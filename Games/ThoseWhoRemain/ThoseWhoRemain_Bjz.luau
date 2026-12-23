@@ -1957,8 +1957,6 @@ do
     --[[ 補給區與下一個出口的階段對應；沿用快照中的 Steps，不改寫伺服器階段。 ]]
     local REST_EXITS = {[2]=3, [8]=9}
     local REST_PREPARE_SECONDS = 5
-    -- 快照的 Door.Draw 以 Opens 起算 2.5 秒捲門動畫。
-    local DOOR_OPEN_SECONDS = 2.5
     local _StreamRequest
     local _SleighCache
     local _NextBoardAt = 0
@@ -2145,28 +2143,16 @@ do
     end
 
     --[[
-        依實際捲門屬性等待開門完成，避免把角色反覆送進仍關閉的門片。
-        @param Target 已載入的出口 Bounds；nil 表示無法確認開門狀態。
-        @return true 表示門已完成開啟；false 表示門仍關閉、開啟中或尚未載入。
-    ]]
-    local function _IsDoorReady(Target)
-        local Door = Target and Target.Parent
-        local Opens = Door and Door:GetAttribute('Opens')
-        return type(Opens) == 'number' and Opens == Opens and math.abs(Opens) ~= math.huge
-            and workspace:GetServerTimeNow() >= Opens+DOOR_OPEN_SECONDS
-    end
-
-    --[[
         開始一次位置觸發嘗試。先停留入口附近或出口邊界內，再跨到另一側。
         @param Root 目前存活的角色根部。
         @param Map 目前載入的地圖。
         @param Step 目前任務階段。
-        @param Target 已辨識的位置標記；第一階段入口缺失時為 nil，改用快照邊界。
+        @param Target 已辨識的位置標記；尚未載入時為 nil，僅使用已查證的 Snapshot 邊界。
         @param bLine 是否為 Line 入口。
         @param Snapshot 已查證但尚未載入的入口資料；省略時只有 Line 可用入口快照。
         使用範例：
         ```lua
-        -- 前提：Root、Map 為目前角色與地圖，Bounds 為已開啟的 Maze1 出口。
+        -- 前提：Root、Map 為目前角色與地圖，Bounds 為目前階段的 Maze1 出口。
         _Begin(Root, Map, 3, Bounds, false)
         -- 出口尚未載入時，僅指定已查證的入口快照作為替代。
         _Begin(Root, Map, 3, nil, false, FIRST_MAZE_ENTRANCE)
@@ -2200,7 +2186,7 @@ do
         local Now = os.clock()
         _Pending = {
             Root=Root, Map=Map, Step=Step, Target=Target, Parent=Target and Target.Parent,
-            Container=if bLine then (Target and Target.Parent) else Map, bLine=bLine,
+            Container=if bLine then (Target and Target.Parent) else Map,
             Across=CFrame.new(Across.Position) * Root.CFrame.Rotation,
             CrossAt=Now + 1.2, NextCrossAt=Now + 1.2, Deadline=Now + 4, bCrossed=false,
         }
@@ -2305,7 +2291,7 @@ do
         使用範例：
         ```lua
         -- 由本控制器排程更新工作，捕捉當前世代；_Step 本身不等待載入。
-        _Step(_Generation) -- 補給最後五秒預載下一個出口；到期且開門後執行進區嘗試。
+        _Step(_Generation) -- 補給最後五秒預載下一個出口；到期後執行進區嘗試。
         ```
     ]]
     local function _Step(Generation: number)
@@ -2351,10 +2337,6 @@ do
                 _Pending = nil
                 _NextAt = Now + 0.5
                 _SetStatus('位置目標已移除，等待重新載入')
-            elseif not _Pending.bLine and _Pending.Target and not _IsDoorReady(_Pending.Target) then
-                _Pending, _NextAt = nil, Now
-                _PresentCollector.Pause(0.5)
-                _SetStatus('出口狀態已變更，等待重新開門')
             elseif Now >= _Pending.Deadline then
                 local Distance = (Root.Position - _Pending.Across.Position).Magnitude
                 _Pending = nil
@@ -2394,23 +2376,16 @@ do
                     Current.Objective, math.ceil(RestRemaining)) else '等待補給倒數資料：'..Current.Objective)
                 return
             end
-            -- 倒數先到期、Step 複寫較晚時，仍可銜接已開啟的下一扇門；不改寫 Step。
+            -- 倒數先到期、Step 複寫較晚時，銜接下一個出口的位置嘗試；不改寫 Step。
             Current = RestExit
-            if not _IsDoorReady(NextTarget) then
-                _SetStatus('補給已結束，等待下一個出口開門：'..Current.Door)
-                return
-            end
         end
         local Target, bLine, WaitReason = _FindTarget(Current, Map)
-        if Target and Current.Door and not _IsDoorReady(Target) then
-            _PresentCollector.Pause(0.5)
-            _SetStatus('等待出口開門完成：'..Current.Door)
-            return
-        end
+        -- 快照的 Opens 用於門片動畫，不能作為所有出口的必要條件。
+        -- 任務階段、補給倒數與實際邊界決定嘗試位置，進區成功仍等待伺服器確認。
         -- Maze1／Exfil 沿用已查證的 Bounds 快照；預載入請求不再阻擋實際進區重試。
         local Snapshot = if Current.Door == 'Maze1' then FIRST_MAZE_ENTRANCE
             elseif Current.Door == 'Exfil' then RUNWAY_ENTRANCE else nil
-        if not Target and Snapshot and not RestExit then
+        if not Target and Snapshot then
             _EnsureStream(Snapshot.Frame.Position, false)
             _Begin(Root, Map, Step, nil, false, Snapshot)
             return
